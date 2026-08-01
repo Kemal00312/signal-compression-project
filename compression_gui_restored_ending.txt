@@ -1,0 +1,75 @@
+
+    def _show_layers(self) -> None:
+        """DCT blok veya DWT katman gösterimi"""
+        method = self.method_var.get()
+        if method == "Lossless (Kayıpsız - Tıbbi)":
+            import tkinter.messagebox as mb
+            mb.showwarning("Uyarı", "Kayıpsız modda katman analizi mevcut değil.")
+            return
+        if not hasattr(self, "_last_coeffs") or self._last_coeffs is None:
+            import tkinter.messagebox as mb
+            mb.showwarning("Uyarı", "Lütfen önce görüntü yükleyin ve Uygula'yı basın.")
+            return
+        import matplotlib.pyplot as plt
+        if method == "JPEG (DCT)":
+            pass  # DCT gösterimi
+        else:
+            coeffs = self._last_coeffs
+            ll = coeffs[0]
+            hl, lh, hh = coeffs[1]
+            fig, axes = plt.subplots(2, 2, figsize=(10, 8))
+            fig.suptitle("DWT Katmanları", fontsize=14, fontweight='bold')
+            titles = ["LL (Yaklaşım)", "HL (Yatay)", "LH (Dikey)", "HH (Çapraz)"]
+            bands = [ll, hl, lh, hh]
+            for ax, band, title in zip(axes.flat, bands, titles):
+                import numpy as np
+                arr = np.abs(band).astype(np.float32)
+                if "LL" not in title:
+                    arr = np.log1p(arr)
+                mn, mx = arr.min(), arr.max()
+                if mx - mn > 1e-9:
+                    arr = (arr - mn) / (mx - mn)
+                ax.imshow(arr, cmap="gray")
+                ax.set_title(title, fontsize=10)
+                ax.axis("off")
+            plt.tight_layout()
+            plt.show()
+
+    def _show_metrics_table(self) -> None:
+        """Metrik tablosunu ayrı pencerede göster"""
+        if not hasattr(self, '_last_metrics') or self._last_metrics is None:
+            import tkinter.messagebox as mb
+            mb.showwarning("Uyarı", "Henüz sıkıştırma yapılmadı.")
+            return
+        pass  # Basit table display
+
+    def _on_apply_compression(self) -> None:
+        """Seçilen yöntemi uygula"""
+        pass  # Ana pipeline
+
+    def _on_quality_changed(self, value: float) -> None:
+        """Kalite slider değişim"""
+        self.quality_label.configure(text=f"Kalite: {int(value)}")
+
+    def _build_ui(self) -> None:
+        """UI'ı oluştur"""
+        pass  # UI building
+
+    def _on_load_image(self) -> None:
+        """Görüntü yükleme"""
+        pass  # Image loading
+
+    def _set_status(self, message: str) -> None:
+        """Status bar'a mesaj yazdır"""
+        if hasattr(self, 'status_var'):
+            self.status_var.set(message)
+
+    def run(self) -> None:
+        """GUI penceresini çalıştır"""
+        self.mainloop()
+
+
+if __name__ == "__main__":
+    # Uygulamayı başlat
+    root = CompressionApp()
+    root.run()

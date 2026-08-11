@@ -1525,6 +1525,46 @@ class CompressionApp(ctk.CTk):
             justify="left",
         )
         self.level_hint.pack(anchor="w", padx=8, pady=(2, 0))
+
+        _sep(self.dwt_controls_frame)
+        ctk.CTkLabel(
+            self.dwt_controls_frame,
+            text="Kuantalama Modu",
+            font=ctk.CTkFont(weight="bold"),
+        ).pack(anchor="w", padx=8)
+        self.quant_mode_seg = ctk.CTkSegmentedButton(
+            self.dwt_controls_frame,
+            values=["Scalar (Varsayılan)", "Uniform"],
+            command=self._on_quant_mode_change,
+        )
+        self.quant_mode_seg.set("Scalar (Varsayılan)")
+        self.quant_mode_seg.pack(fill="x", padx=8, pady=(6, 6))
+
+        self.manual_step_toggle = ctk.CTkSwitch(
+            self.dwt_controls_frame,
+            text="Manuel adım kullan",
+            command=self._on_manual_step_toggle,
+        )
+        self.manual_step_toggle.pack(anchor="w", padx=8, pady=(2, 4))
+
+        self.manual_step_entry = ctk.CTkEntry(
+            self.dwt_controls_frame,
+            placeholder_text="Δ değeri",
+            width=120,
+        )
+        self.manual_step_entry.configure(state="disabled")
+        self.manual_step_entry.pack(anchor="w", padx=8, pady=(0, 2))
+
+        self.manual_step_hint = ctk.CTkLabel(
+            self.dwt_controls_frame,
+            text="Manuel adım aktifse hedef BPP/CR yok sayılır.",
+            font=ctk.CTkFont(size=11),
+            text_color=TEXT_SECONDARY,
+            wraplength=260,
+            justify="left",
+        )
+        self.manual_step_hint.pack(anchor="w", padx=8, pady=(2, 0))
+
         self.dwt_controls_frame.pack(fill="x", padx=0, pady=0)
 
         _sep(self.left_scroll)
@@ -2226,13 +2266,14 @@ class CompressionApp(ctk.CTk):
             self.band_row_dwt.pack(fill="x", padx=0, pady=0)
 
     def _update_dwt_controls_visibility(self, method: str) -> None:
-        """DCT modunda dalgacık/seviye kontrollerini gizle."""
+        """Yalnızca JPEG2000 (DWT) modunda dalgacık/seviye/kuantalama
+        kontrollerini göster; DCT ve Lossless'te gizle."""
         if not hasattr(self, "dwt_controls_frame"):
             return
-        if method == "JPEG (DCT)":
-            self.dwt_controls_frame.pack_forget()
-        else:
+        if "JPEG2000" in method:
             self.dwt_controls_frame.pack(fill="x", padx=0, pady=0)
+        else:
+            self.dwt_controls_frame.pack_forget()
 
     def _update_dct_center_layout(self, method: str) -> None:
         """DCT modunda üst şemayı gizle; histogramı analiz panelinden sonra göster."""
@@ -3330,6 +3371,14 @@ class CompressionApp(ctk.CTk):
 
         self._update_quant_hint_labels(q, method)
         self._schedule_process_debounced()
+
+    def _on_quant_mode_change(self, _value: str = "") -> None:
+        """Kuantalama modu değişimi (placeholder — sonraki aşamada bağlanacak)."""
+        pass
+
+    def _on_manual_step_toggle(self) -> None:
+        """Manuel adım anahtarı (placeholder — sonraki aşamada bağlanacak)."""
+        pass
 
     def _on_wavelet_changed(self, _choice: str = "") -> None:
         """Dalgacık seçildiğinde hint'i güncelle ve görüntüyü hemen yeniden işle."""

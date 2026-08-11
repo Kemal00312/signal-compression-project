@@ -1400,7 +1400,7 @@ class CompressionApp(ctk.CTk):
         self.left_panel = ctk.CTkFrame(
             body,
             width=308,
-            corner_radius=16,
+            corner_radius=RADIUS_LG,
             fg_color=PANEL_BG,
             border_width=1,
             border_color=SEP_COLOR,
@@ -1673,7 +1673,7 @@ class CompressionApp(ctk.CTk):
         # --- Görüntüler bölümü ---
         img_frame = ctk.CTkFrame(
             center,
-            corner_radius=16,
+            corner_radius=RADIUS_LG,
             fg_color=PANEL_BG,
             border_width=1,
             border_color=SEP_COLOR,
@@ -1749,7 +1749,7 @@ class CompressionApp(ctk.CTk):
         history_panel = ctk.CTkFrame(
             body,
             width=250,
-            corner_radius=16,
+            corner_radius=RADIUS_LG,
             fg_color=PANEL_BG,
             border_width=1,
             border_color=SEP_COLOR,
@@ -1758,7 +1758,7 @@ class CompressionApp(ctk.CTk):
         history_panel.grid_propagate(False)
 
         # İşlem geçmişi: sağ panel
-        self.history_frame = ctk.CTkFrame(history_panel, fg_color="white", corner_radius=10)
+        self.history_frame = ctk.CTkFrame(history_panel, fg_color="white", corner_radius=RADIUS_MD)
         self.history_frame.pack(fill="both", expand=True, padx=8, pady=8)
 
         self.history_header = ctk.CTkFrame(self.history_frame, fg_color="transparent")
@@ -1851,7 +1851,7 @@ class CompressionApp(ctk.CTk):
         self.metric_note.pack(anchor="w", padx=16, pady=(0, 10))
 
         # Analiz önizlemesi — pack sırası _update_dct_center_layout ile yönteme göre ayarlanır
-        self.band_frame = ctk.CTkFrame(center, fg_color="white", corner_radius=10)
+        self.band_frame = ctk.CTkFrame(center, fg_color="white", corner_radius=RADIUS_MD)
 
         self._hist_block_title = ctk.CTkLabel(
             center,
@@ -1901,7 +1901,7 @@ class CompressionApp(ctk.CTk):
 
         # --- 1. JPEG Pipeline (collapsible, kompakt) ---
         self._dct_pipeline_open = True
-        self.dct_pipeline_section = ctk.CTkFrame(self.band_row_dct, fg_color="#E8EAF6", corner_radius=6)
+        self.dct_pipeline_section = ctk.CTkFrame(self.band_row_dct, fg_color="#E8EAF6", corner_radius=RADIUS_SM)
         self.dct_pipeline_section.pack(fill="x", padx=12, pady=(0, 8))
         self.btn_pipeline_toggle = ctk.CTkButton(
             self.dct_pipeline_section,
@@ -1935,7 +1935,7 @@ class CompressionApp(ctk.CTk):
         self._draw_dct_pipeline_compact()
 
         # --- 2. Example 8×8 Block Analysis (ana odak) ---
-        self.dct_example_frame = ctk.CTkFrame(self.band_row_dct, fg_color=BG_MAIN, corner_radius=6)
+        self.dct_example_frame = ctk.CTkFrame(self.band_row_dct, fg_color=BG_MAIN, corner_radius=RADIUS_SM)
         self.dct_example_frame.pack(fill="x", padx=12, pady=(0, 8))
 
         ctk.CTkLabel(
@@ -1982,7 +1982,7 @@ class CompressionApp(ctk.CTk):
             cell = ctk.CTkFrame(
                 dct_mat_grid,
                 fg_color="#FAFAFA",
-                corner_radius=8,
+                corner_radius=RADIUS_SM,
                 border_width=1,
                 border_color=SURFACE_NEUTRAL,
             )
@@ -2053,7 +2053,7 @@ class CompressionApp(ctk.CTk):
         self.dct_zigzag_coeffs_label.pack(anchor="w", pady=(0, 4))
 
         # --- Metrikler (kompakt) ---
-        self.dct_metrics_frame = ctk.CTkFrame(self.band_row_dct, fg_color="#E3F2FD", corner_radius=6)
+        self.dct_metrics_frame = ctk.CTkFrame(self.band_row_dct, fg_color="#E3F2FD", corner_radius=RADIUS_SM)
         self.dct_metrics_frame.pack(fill="x", padx=12, pady=(0, 8))
         ctk.CTkLabel(
             self.dct_metrics_frame,
@@ -2125,7 +2125,7 @@ class CompressionApp(ctk.CTk):
             grid: ctk.CTkFrame,
             title_store: Dict[str, ctk.CTkLabel],
         ) -> Tuple[ctk.CTkLabel, ctk.CTkFrame]:
-            cell = ctk.CTkFrame(grid, fg_color=BG_MAIN, corner_radius=6)  # FR-7
+            cell = ctk.CTkFrame(grid, fg_color=BG_MAIN, corner_radius=RADIUS_SM)  # FR-7
             cell.grid(row=row, column=col, padx=4, pady=4, sticky="nsew")  # FR-7
             tit = ctk.CTkLabel(
                 cell,
@@ -2156,7 +2156,7 @@ class CompressionApp(ctk.CTk):
             self.band_labels[name] = lbl
             self.dwt_band_cells[name] = cell
 
-        self.dwt_mosaic_frame = ctk.CTkFrame(self.band_grid, fg_color=BG_MAIN, corner_radius=6)
+        self.dwt_mosaic_frame = ctk.CTkFrame(self.band_grid, fg_color=BG_MAIN, corner_radius=RADIUS_SM)
         self.dwt_mosaic_frame.grid(row=0, column=0, rowspan=2, columnspan=2, padx=4, pady=4, sticky="nsew")
         self.dwt_mosaic_title = ctk.CTkLabel(
             self.dwt_mosaic_frame,
@@ -3032,7 +3032,7 @@ class CompressionApp(ctk.CTk):
             return
 
         for entry in reversed(self._run_history):
-            card = ctk.CTkFrame(self.history_scroll, fg_color=BG_MAIN, corner_radius=8)
+            card = ctk.CTkFrame(self.history_scroll, fg_color=BG_MAIN, corner_radius=RADIUS_SM)
             card.pack(fill="x", padx=2, pady=4)
 
             ctk.CTkLabel(

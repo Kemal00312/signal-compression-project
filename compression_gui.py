@@ -1226,6 +1226,41 @@ IMG_FRAME_RADIUS = 14
 RADIUS_SM = 8
 RADIUS_MD = 12
 RADIUS_LG = 16
+
+# --- Tipografi sabitleri (CompressionApp; ComparisonWindow ayrı ele alınır) ---
+# CTkFont, Tk root oluşmadan yaratılamaz → _ensure_ui_fonts() ile doldurulur.
+FONT_APP_TITLE = None
+FONT_APP_SUBTITLE = None
+FONT_SECTION = None
+FONT_SUBSECTION = None
+FONT_SUBSECTION_REG = None
+FONT_LABEL = None
+FONT_LABEL_SM = None
+FONT_BODY = None
+FONT_HINT = None
+FONT_MONO = None
+FONT_DECOR = None
+
+
+def _ensure_ui_fonts() -> None:
+    """Tk root hazır olduktan sonra tipografi sabitlerini bir kez oluştur."""
+    global FONT_APP_TITLE, FONT_APP_SUBTITLE, FONT_SECTION, FONT_SUBSECTION
+    global FONT_SUBSECTION_REG, FONT_LABEL, FONT_LABEL_SM, FONT_BODY
+    global FONT_HINT, FONT_MONO, FONT_DECOR
+    if FONT_APP_TITLE is not None:
+        return
+    FONT_APP_TITLE = ctk.CTkFont(family="Segoe UI", size=22, weight="bold")
+    FONT_APP_SUBTITLE = ctk.CTkFont(family="Segoe UI", size=13)
+    FONT_SECTION = ctk.CTkFont(size=16, weight="bold")
+    FONT_SUBSECTION = ctk.CTkFont(size=14, weight="bold")
+    FONT_SUBSECTION_REG = ctk.CTkFont(size=14)
+    FONT_LABEL = ctk.CTkFont(size=12, weight="bold")
+    FONT_LABEL_SM = ctk.CTkFont(size=10, weight="bold")
+    FONT_BODY = ctk.CTkFont(size=11)
+    FONT_HINT = ctk.CTkFont(size=10)
+    FONT_MONO = ctk.CTkFont(family="Courier", size=10)
+    FONT_DECOR = ctk.CTkFont(size=48)
+
 # Varsayılan işlem çözünürlüğü (genişlik, yükseklik); OpenCV resize (w,h) sırası
 DEFAULT_TARGET_SIZE: Tuple[int, int] = (512, 512)
 
@@ -1241,6 +1276,7 @@ BPP_DEFAULT: float = 0.5
 CR_MIN: float = 2.0
 CR_MAX: float = 50.0
 CR_DEFAULT: float = 10.0
+MANUAL_DELTA_MAX: float = 500.0
 
 
 def compression_coeff_bounds(is_cr_mode: bool) -> Tuple[float, float]:
@@ -1336,6 +1372,7 @@ class CompressionApp(ctk.CTk):
 
     def __init__(self) -> None:
         super().__init__()  # CTk kök penceresini başlat
+        _ensure_ui_fonts()
         self.title("CENG 384 Proje: Görüntü Sıkıştırma Sistemi")
         self.geometry("1700x1000")  # Başlangıç boyutu (artırılmış)
         self.minsize(1200, 800)  # Küçültme alt sınırı (artırılmış)
@@ -1348,6 +1385,7 @@ class CompressionApp(ctk.CTk):
         self._display_orig: Optional[np.ndarray] = None  # RGB önizleme için (thumbnail)
         self._display_recon: Optional[np.ndarray] = None  # Yeniden oluşturulan gri RGB önizleme
         self._is_color_image: bool = False  # Renkli görüntü flag'i (3-channel)
+        self._quant_mode: str = "scalar"  # Kuantalama modu: "scalar" | "uniform"
         self._original_raw_bytes: int = 0  # İsteğe bağlı; şu an ham bellek boyutu
         self._last_coeffs: Optional[List] = None  # Son DWT coeffs (Katmanları Gör butonu için) (FR-7)
         self._last_coeffs = None  # Başlangıçta katsayı yok (debug/FR-7)
@@ -1380,13 +1418,13 @@ class CompressionApp(ctk.CTk):
         ctk.CTkLabel(
             header,
             text="CENG 384 Proje: Görüntü Sıkıştırma Sistemi",
-            font=ctk.CTkFont(family="Segoe UI", size=22, weight="bold"),
+            font=FONT_APP_TITLE,
             text_color="#1a237e",
         ).pack(anchor="w")
         ctk.CTkLabel(
             header,
             text="JPEG ve JPEG2000 (DWT) karşılaştırması — kontrol paneli ve anlık analiz",
-            font=ctk.CTkFont(family="Segoe UI", size=13),
+            font=FONT_APP_SUBTITLE,
             text_color="#546e7a",
         ).pack(anchor="w", pady=(4, 0))
 
@@ -1419,7 +1457,7 @@ class CompressionApp(ctk.CTk):
         ctk.CTkLabel(
             self.left_scroll,
             text="Kontrol Paneli",
-            font=ctk.CTkFont(size=16, weight="bold"),
+            font=FONT_SECTION,
             text_color=TEXT_PRIMARY,
         ).pack(anchor="w", padx=8, pady=(4, 2))
 
@@ -1455,7 +1493,7 @@ class CompressionApp(ctk.CTk):
         ctk.CTkLabel(
             self.left_scroll,
             text="Yöntem Seçimi",
-            font=ctk.CTkFont(weight="bold"),
+            font=FONT_LABEL,
         ).pack(anchor="w", padx=8)
         self.method_var = ctk.StringVar(value="JPEG2000 (DWT)")
         self._method_var = self.method_var  # Türkçe: karşılaştır butonunda aynı değişkeni kullanmak için alias
@@ -1479,12 +1517,12 @@ class CompressionApp(ctk.CTk):
         ctk.CTkLabel(
             self.dwt_controls_frame,
             text="Dalgacık Tipi",
-            font=ctk.CTkFont(weight="bold"),
+            font=FONT_LABEL,
         ).pack(anchor="w", padx=8)
         self.wavelet_var = ctk.StringVar(value="haar")
         self.wavelet_menu = ctk.CTkOptionMenu(
             self.dwt_controls_frame,
-            values=["haar", "db2", "db4", "db6", "db8", "db32", "bior4.4"],
+            values=["haar", "db2", "db4", "db6", "db8", "db12", "db32", "bior4.4"],
             variable=self.wavelet_var,
             command=self._on_wavelet_changed,
             width=250,
@@ -1493,7 +1531,7 @@ class CompressionApp(ctk.CTk):
         self.wavelet_hint = ctk.CTkLabel(
             self.dwt_controls_frame,
             text="",
-            font=ctk.CTkFont(size=10),
+            font=FONT_HINT,
             text_color="#90caf9",
             wraplength=260,
             justify="left",
@@ -1503,7 +1541,7 @@ class CompressionApp(ctk.CTk):
         self.level_title = ctk.CTkLabel(
             self.dwt_controls_frame,
             text="Dekompozisyon Seviyesi (1–3)",
-            font=ctk.CTkFont(weight="bold"),
+            font=FONT_LABEL,
         )
         self.level_title.pack(anchor="w", padx=8, pady=(0, 0))
         self.level_var = ctk.IntVar(value=2)
@@ -1519,7 +1557,7 @@ class CompressionApp(ctk.CTk):
         self.level_hint = ctk.CTkLabel(
             self.dwt_controls_frame,
             text="DWT modunda aktif.",
-            font=ctk.CTkFont(size=11),
+            font=FONT_BODY,
             text_color="#90caf9",
             wraplength=260,
             justify="left",
@@ -1530,7 +1568,7 @@ class CompressionApp(ctk.CTk):
         ctk.CTkLabel(
             self.dwt_controls_frame,
             text="Kuantalama Modu",
-            font=ctk.CTkFont(weight="bold"),
+            font=FONT_LABEL,
         ).pack(anchor="w", padx=8)
         self.quant_mode_seg = ctk.CTkSegmentedButton(
             self.dwt_controls_frame,
@@ -1557,8 +1595,8 @@ class CompressionApp(ctk.CTk):
 
         self.manual_step_hint = ctk.CTkLabel(
             self.dwt_controls_frame,
-            text="Manuel adım aktifse hedef BPP/CR yok sayılır.",
-            font=ctk.CTkFont(size=11),
+            text="Manuel adım aktifse hedef BPP/CR yok sayılır. Δ üst sınırı: 500.",
+            font=FONT_BODY,
             text_color=TEXT_SECONDARY,
             wraplength=260,
             justify="left",
@@ -1573,7 +1611,7 @@ class CompressionApp(ctk.CTk):
         ctk.CTkLabel(
             self.left_scroll,
             text="Sıkıştırma Modu",
-            font=ctk.CTkFont(weight="bold"),
+            font=FONT_LABEL,
         ).pack(anchor="w", padx=8, pady=(0, 2))
         self.comp_mode_var = ctk.StringVar(value="BPP")
         self.comp_mode_seg = ctk.CTkSegmentedButton(
@@ -1588,7 +1626,7 @@ class CompressionApp(ctk.CTk):
         self.hardness_title = ctk.CTkLabel(
             self.left_scroll,
             text="Hedef BPP (Bits Per Pixel)",
-            font=ctk.CTkFont(weight="bold"),
+            font=FONT_LABEL,
         )
         self.hardness_title.pack(anchor="w", padx=8, pady=(0, 0))
         
@@ -1613,7 +1651,7 @@ class CompressionApp(ctk.CTk):
         self.coeff_range_label = ctk.CTkLabel(
             self.compression_control_frame,
             text=self._coeff_range_text(False),
-            font=ctk.CTkFont(size=10),
+            font=FONT_HINT,
             text_color="#78909c",
         )
         self.coeff_range_label.pack(anchor="w", pady=(2, 0))
@@ -1625,7 +1663,7 @@ class CompressionApp(ctk.CTk):
         self.quant_hint = ctk.CTkLabel(
             self.compression_control_frame,
             text="",
-            font=ctk.CTkFont(size=10),
+            font=FONT_HINT,
             text_color="#90caf9",
             justify="left",
         )
@@ -1725,7 +1763,7 @@ class CompressionApp(ctk.CTk):
 
         self.orig_frame = ctk.CTkFrame(img_frame, corner_radius=IMG_FRAME_RADIUS, fg_color="white")
         self.orig_frame.grid(row=0, column=0, padx=16, pady=20, sticky="n")
-        ctk.CTkLabel(self.orig_frame, text="Orijinal Görüntü", font=ctk.CTkFont(weight="bold")).pack(pady=(12, 6))
+        ctk.CTkLabel(self.orig_frame, text="Orijinal Görüntü", font=FONT_LABEL).pack(pady=(12, 6))
         # CTkLabel: görüntü yokken metin; yüklendikten sonra _set_image_label ile PIL/CTkImage
         self.lbl_orig = ctk.CTkLabel(
             self.orig_frame,
@@ -1734,7 +1772,7 @@ class CompressionApp(ctk.CTk):
             height=320,
             fg_color="#eceff1",
             text_color="#78909c",
-            font=ctk.CTkFont(size=14),
+            font=FONT_SUBSECTION_REG,
             justify="center",
         )
         self.lbl_orig.pack(padx=16, pady=(0, 4))
@@ -1742,12 +1780,12 @@ class CompressionApp(ctk.CTk):
         self.lbl_orig_caption = ctk.CTkLabel(
             self.orig_frame,
             text="Çözünürlük: —",
-            font=ctk.CTkFont(size=12),
+            font=FONT_BODY,
             text_color=TEXT_SECONDARY,
         )
         self.lbl_orig_caption.pack(pady=(0, 12))
 
-        arrow = ctk.CTkLabel(img_frame, text="➜", font=ctk.CTkFont(size=48), text_color=ACCENT)
+        arrow = ctk.CTkLabel(img_frame, text="➜", font=FONT_DECOR, text_color=ACCENT)
         arrow.grid(row=0, column=1, pady=120, padx=30)
 
         self.recon_frame = ctk.CTkFrame(img_frame, corner_radius=IMG_FRAME_RADIUS, fg_color="white")
@@ -1755,7 +1793,7 @@ class CompressionApp(ctk.CTk):
         ctk.CTkLabel(
             self.recon_frame,
             text="Sıkıştırılmış / Yeniden Oluşturulmuş",
-            font=ctk.CTkFont(weight="bold"),
+            font=FONT_LABEL,
         ).pack(pady=(12, 6))
         self.lbl_recon = ctk.CTkLabel(
             self.recon_frame,
@@ -1764,14 +1802,14 @@ class CompressionApp(ctk.CTk):
             height=320,
             fg_color="#eceff1",
             text_color="#78909c",
-            font=ctk.CTkFont(size=14),
+            font=FONT_SUBSECTION_REG,
             justify="center",
         )
         self.lbl_recon.pack(padx=16, pady=(0, 4))
         self.lbl_recon_caption = ctk.CTkLabel(
             self.recon_frame,
             text="Çözünürlük: —",
-            font=ctk.CTkFont(size=12),
+            font=FONT_BODY,
             text_color=TEXT_SECONDARY,
         )
         self.lbl_recon_caption.pack(pady=(0, 12))
@@ -1807,7 +1845,7 @@ class CompressionApp(ctk.CTk):
         ctk.CTkLabel(
             self.history_header,
             text="İşlem Geçmişi (Son 10)",
-            font=ctk.CTkFont(size=13, weight="bold"),
+            font=FONT_SUBSECTION,
             text_color=TEXT_PRIMARY,
         ).pack(side="left", padx=(4, 0), pady=(2, 2))
 
@@ -1843,14 +1881,14 @@ class CompressionApp(ctk.CTk):
         self.schema_title_label = ctk.CTkLabel(
             center,
             text="2D DWT Subband Structure",
-            font=ctk.CTkFont(weight="bold"),
+            font=FONT_LABEL,
         )
         self.schema_title_label.pack(anchor="w", padx=16, pady=(14, 2))
 
         self.dct_explanation_label = ctk.CTkLabel(
             center,
             text="",
-            font=ctk.CTkFont(size=11),
+            font=FONT_BODY,
             text_color="#546e7a",
             wraplength=720,
             justify="left",
@@ -1884,7 +1922,7 @@ class CompressionApp(ctk.CTk):
         self.metric_note = ctk.CTkLabel(
             center,
             text="",
-            font=ctk.CTkFont(size=11),
+            font=FONT_BODY,
             text_color=TEXT_SECONDARY,
             wraplength=370,
         )
@@ -1896,12 +1934,12 @@ class CompressionApp(ctk.CTk):
         self._hist_block_title = ctk.CTkLabel(
             center,
             text="Anlık grafikler (katsayı dağılımı)",
-            font=ctk.CTkFont(weight="bold"),
+            font=FONT_LABEL,
         )
         self._hist_block_sub = ctk.CTkLabel(
             center,
             text="Yönteme göre DWT veya DCT katsayıları",
-            font=ctk.CTkFont(size=11),
+            font=FONT_BODY,
             text_color="#78909c",
         )
         self.fig = Figure(figsize=(5.5, 5.0), dpi=100)
@@ -1924,7 +1962,7 @@ class CompressionApp(ctk.CTk):
         self.band_panel_heading = ctk.CTkLabel(
             self.band_frame,
             text="Analiz önizlemesi",
-            font=ctk.CTkFont(size=13, weight="bold"),
+            font=FONT_SUBSECTION,
             text_color=TEXT_PRIMARY,
         )
         self.band_panel_heading.pack(anchor="w", padx=12, pady=(10, 4))
@@ -1934,7 +1972,7 @@ class CompressionApp(ctk.CTk):
         self._lbl_band_row_dct = ctk.CTkLabel(
             self.band_row_dct,
             text="JPEG / DCT Coefficient Analysis",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=FONT_LABEL,
             text_color=ACCENT_HOVER,
         )
         self._lbl_band_row_dct.pack(anchor="w", padx=12, pady=(4, 2))
@@ -1966,7 +2004,7 @@ class CompressionApp(ctk.CTk):
         self.dct_pipeline_info_label = ctk.CTkLabel(
             self.dct_pipeline_body,
             text="—",
-            font=ctk.CTkFont(size=10),
+            font=FONT_HINT,
             text_color="#455a64",
             wraplength=680,
             justify="left",
@@ -1981,7 +2019,7 @@ class CompressionApp(ctk.CTk):
         ctk.CTkLabel(
             self.dct_example_frame,
             text="Example 8×8 Block Analysis",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=FONT_LABEL,
             text_color=ACCENT_HOVER,
         ).pack(anchor="w", padx=8, pady=(10, 4))
 
@@ -1994,13 +2032,13 @@ class CompressionApp(ctk.CTk):
         ctk.CTkLabel(
             sel_info,
             text="Selected 8×8 Block on Image",
-            font=ctk.CTkFont(size=10, weight="bold"),
+            font=FONT_LABEL_SM,
             text_color=TEXT_SECONDARY,
         ).pack(anchor="w")
         self.dct_block_pos_label = ctk.CTkLabel(
             sel_info,
             text="Block position: —",
-            font=ctk.CTkFont(size=10),
+            font=FONT_HINT,
             text_color="#78909c",
         )
         self.dct_block_pos_label.pack(anchor="w", pady=(2, 0))
@@ -2037,7 +2075,7 @@ class CompressionApp(ctk.CTk):
         ctk.CTkLabel(
             cell_orig,
             text="Original 8×8 Pixel Block",
-            font=ctk.CTkFont(size=10, weight="bold"),
+            font=FONT_LABEL_SM,
             text_color=ACCENT_HOVER,
         ).pack(pady=(0, 4))
 
@@ -2047,7 +2085,7 @@ class CompressionApp(ctk.CTk):
         ctk.CTkLabel(
             cell_dct,
             text="DCT Coefficient Matrix",
-            font=ctk.CTkFont(size=10, weight="bold"),
+            font=FONT_LABEL_SM,
             text_color=ACCENT_HOVER,
         ).pack(pady=(0, 2))
         ctk.CTkLabel(
@@ -2063,7 +2101,7 @@ class CompressionApp(ctk.CTk):
         ctk.CTkLabel(
             cell_quant,
             text="Quantized DCT Matrix",
-            font=ctk.CTkFont(size=10, weight="bold"),
+            font=FONT_LABEL_SM,
             text_color=ACCENT_HOVER,
         ).pack(pady=(0, 2))
         ctk.CTkLabel(
@@ -2079,13 +2117,13 @@ class CompressionApp(ctk.CTk):
         ctk.CTkLabel(
             cell_zigzag,
             text="Zigzag Scan Result (1D)",
-            font=ctk.CTkFont(size=10, weight="bold"),
+            font=FONT_LABEL_SM,
             text_color=ACCENT_HOVER,
         ).pack(pady=(0, 4))
         self.dct_zigzag_coeffs_label = ctk.CTkLabel(
             cell_zigzag,
             text="First 16 Zigzag Coefficients\n—",
-            font=ctk.CTkFont(family="Courier", size=10),
+            font=FONT_MONO,
             text_color=TEXT_PRIMARY,
             justify="left",
             wraplength=320,
@@ -2098,18 +2136,18 @@ class CompressionApp(ctk.CTk):
         ctk.CTkLabel(
             self.dct_metrics_frame,
             text="Metrikler",
-            font=ctk.CTkFont(size=10, weight="bold"),
+            font=FONT_LABEL_SM,
             text_color=ACCENT_HOVER,
         ).pack(anchor="w", padx=8, pady=(6, 2))
         dct_met_row = ctk.CTkFrame(self.dct_metrics_frame, fg_color="transparent")
         dct_met_row.pack(fill="x", padx=8, pady=(0, 8))
-        self.dct_metric_psnr = ctk.CTkLabel(dct_met_row, text="PSNR: —", font=ctk.CTkFont(size=11))
+        self.dct_metric_psnr = ctk.CTkLabel(dct_met_row, text="PSNR: —", font=FONT_BODY)
         self.dct_metric_psnr.pack(side="left", padx=(0, 14))
-        self.dct_metric_mse = ctk.CTkLabel(dct_met_row, text="MSE: —", font=ctk.CTkFont(size=11))
+        self.dct_metric_mse = ctk.CTkLabel(dct_met_row, text="MSE: —", font=FONT_BODY)
         self.dct_metric_mse.pack(side="left", padx=(0, 14))
-        self.dct_metric_cr = ctk.CTkLabel(dct_met_row, text="Compression: —", font=ctk.CTkFont(size=11))
+        self.dct_metric_cr = ctk.CTkLabel(dct_met_row, text="Compression: —", font=FONT_BODY)
         self.dct_metric_cr.pack(side="left", padx=(0, 14))
-        self.dct_metric_file = ctk.CTkLabel(dct_met_row, text="File Size: —", font=ctk.CTkFont(size=11))
+        self.dct_metric_file = ctk.CTkLabel(dct_met_row, text="File Size: —", font=FONT_BODY)
         self.dct_metric_file.pack(side="left", padx=(0, 14))
 
         # --- 3. Frequency Region Visualization ---
@@ -2143,7 +2181,7 @@ class CompressionApp(ctk.CTk):
         self._lbl_band_row_dwt = ctk.CTkLabel(
             self.band_row_dwt,
             text="2D DWT Subband Structure (JPEG2000)",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=FONT_LABEL,
             text_color="#6a1b9a",
         )
         self._lbl_band_row_dwt.pack(anchor="w", padx=12, pady=(4, 2))
@@ -2219,7 +2257,7 @@ class CompressionApp(ctk.CTk):
         self._status_label = ctk.CTkLabel(
             self.status_frame,
             text="",
-            font=ctk.CTkFont(size=12),
+            font=FONT_BODY,
             text_color="#eceff1",
             anchor="w",
         )
@@ -3068,7 +3106,7 @@ class CompressionApp(ctk.CTk):
                 self.history_scroll,
                 text="Henüz işlem kaydı yok.",
                 text_color="#78909c",
-                font=ctk.CTkFont(size=11),
+                font=FONT_BODY,
             ).pack(anchor="w", padx=6, pady=6)
             return
 
@@ -3079,7 +3117,7 @@ class CompressionApp(ctk.CTk):
             ctk.CTkLabel(
                 card,
                 text=f"{entry['time']}  |  {entry['method']}",
-                font=ctk.CTkFont(size=12, weight="bold"),
+                font=FONT_LABEL,
                 text_color=TEXT_PRIMARY,
                 anchor="w",
             ).pack(fill="x", padx=8, pady=(6, 0))
@@ -3087,7 +3125,7 @@ class CompressionApp(ctk.CTk):
             ctk.CTkLabel(
                 card,
                 text=f"📄 {entry['filename']}",
-                font=ctk.CTkFont(size=10),
+                font=FONT_HINT,
                 text_color=ACCENT_HOVER,
                 anchor="w",
             ).pack(fill="x", padx=8, pady=(2, 0))
@@ -3096,7 +3134,7 @@ class CompressionApp(ctk.CTk):
             ctk.CTkLabel(
                 card,
                 text=f"Seviye: L{entry['level']}   {text_target}",
-                font=ctk.CTkFont(size=11),
+                font=FONT_BODY,
                 text_color=TEXT_SECONDARY,
                 anchor="w",
             ).pack(fill="x", padx=8, pady=(0, 0))
@@ -3104,7 +3142,7 @@ class CompressionApp(ctk.CTk):
             ctk.CTkLabel(
                 card,
                 text=f"PSNR: {entry['psnr']:.2f} dB   MSE: {entry['mse']:.4f}",
-                font=ctk.CTkFont(size=11),
+                font=FONT_BODY,
                 text_color=TEXT_PRIMARY,
                 anchor="w",
             ).pack(fill="x", padx=8, pady=(0, 0))
@@ -3112,7 +3150,7 @@ class CompressionApp(ctk.CTk):
             ctk.CTkLabel(
                 card,
                 text=f"Huffman: {entry['huffman']}",
-                font=ctk.CTkFont(size=11),
+                font=FONT_BODY,
                 text_color=TEXT_PRIMARY,
                 anchor="w",
             ).pack(fill="x", padx=8, pady=(0, 6))
@@ -3344,6 +3382,7 @@ class CompressionApp(ctk.CTk):
                 "db4": "🌊 db4 (Daubechies 4) ⭐ ÖNERİLEN\n  Hız: Dengeli\n  Kalite: İyi\n  Detay: Pürüzsüz",
                 "db6": "🎯 db6 (Daubechies 6)\n  Hız: Yavaş\n  Kalite: Yüksek\n  Detay: Ince Detaylar",
                 "db8": "🔬 db8 (Daubechies 8)\n  Hız: Çok Yavaş\n  Kalite: Çok Yüksek\n  Detay: Kapsamlı Analiz",
+                "db12": "💠 db12 (Daubechies 12)\n  Hız: Orta\n  Kalite: Yüksek\n  Detay: Çok İnce",
                 "db32": "🧬 db32 (Daubechies 32)\n  Hız: Aşırı Yavaş\n  Kalite: Olağanüstü\n  Detay: Maksimum Ayrışma",
                 "bior4.4": "📐 bior4.4 (Biorthogonal)\n  Hız: Orta\n  Kalite: JPEG2000 Uyumlu\n  Detay: Simetrik",
             }
@@ -3372,13 +3411,16 @@ class CompressionApp(ctk.CTk):
         self._update_quant_hint_labels(q, method)
         self._schedule_process_debounced()
 
-    def _on_quant_mode_change(self, _value: str = "") -> None:
-        """Kuantalama modu değişimi (placeholder — sonraki aşamada bağlanacak)."""
-        pass
+    def _on_quant_mode_change(self, choice: str = "") -> None:
+        """Kuantalama modu değişimi — snap'e aktarılır; uniform henüz ayrı algoritma kullanmaz."""
+        self._quant_mode = "uniform" if choice == "Uniform" else "scalar"
 
     def _on_manual_step_toggle(self) -> None:
-        """Manuel adım anahtarı (placeholder — sonraki aşamada bağlanacak)."""
-        pass
+        """Manuel adım anahtarı: entry'yi aç/kapat."""
+        if self.manual_step_toggle.get():
+            self.manual_step_entry.configure(state="normal")
+        else:
+            self.manual_step_entry.configure(state="disabled")
 
     def _on_wavelet_changed(self, _choice: str = "") -> None:
         """Dalgacık seçildiğinde hint'i güncelle ve görüntüyü hemen yeniden işle."""
@@ -3389,6 +3431,7 @@ class CompressionApp(ctk.CTk):
             "db4": "🌊 db4 (Daubechies 4) ⭐ ÖNERİLEN\n  Hız: Dengeli\n  Kalite: İyi\n  Detay: Pürüzsüz",
             "db6": "🎯 db6 (Daubechies 6)\n  Hız: Yavaş\n  Kalite: Yüksek\n  Detay: Ince Detaylar",
             "db8": "🔬 db8 (Daubechies 8)\n  Hız: Çok Yavaş\n  Kalite: Çok Yüksek\n  Detay: Kapsamlı Analiz",
+            "db12": "💠 db12 (Daubechies 12)\n  Hız: Orta\n  Kalite: Yüksek\n  Detay: Çok İnce",
             "db32": "🧬 db32 (Daubechies 32)\n  Hız: Aşırı Yavaş\n  Kalite: Olağanüstü\n  Detay: Maksimum Ayrışma",
             "bior4.4": "📐 bior4.4 (Biorthogonal)\n  Hız: Orta\n  Kalite: JPEG2000 Uyumlu\n  Detay: Simetrik",
         }
@@ -3420,6 +3463,14 @@ class CompressionApp(ctk.CTk):
             target_ratio = 0.0
             target_size_bytes = 0
             hardness = target_bpp
+        manual_step_value = None
+        try:
+            raw_step = self.manual_step_entry.get().strip()
+            if raw_step:
+                manual_step_value = float(raw_step)
+                manual_step_value = min(manual_step_value, MANUAL_DELTA_MAX)
+        except (TypeError, ValueError):
+            manual_step_value = None
         return {
             "method": self.method_var.get(),
             "coeff_val": coeff_val,
@@ -3436,6 +3487,9 @@ class CompressionApp(ctk.CTk):
             "original_bgr": np.array(self._original_bgr, copy=True),
             "is_color_image": bool(self._is_color_image),
             "image_path": self._image_path,
+            "quant_mode": self._quant_mode,
+            "manual_step_enabled": bool(self.manual_step_toggle.get()),
+            "manual_step_value": manual_step_value,
         }
 
     @contextlib.contextmanager
@@ -3612,7 +3666,7 @@ class CompressionApp(ctk.CTk):
         toolbar = ctk.CTkFrame(zoom_win, fg_color="transparent")
         toolbar.pack(fill="x", padx=10, pady=(10, 6))
 
-        ctk.CTkLabel(toolbar, text="Zoom:", font=ctk.CTkFont(weight="bold")).pack(side="left", padx=(0, 8))
+        ctk.CTkLabel(toolbar, text="Zoom:", font=FONT_LABEL).pack(side="left", padx=(0, 8))
         zoom_var = tk.StringVar(value="2x")
 
         canvas_wrap = tk.Frame(zoom_win, bg="#e9eef2")
@@ -3656,7 +3710,7 @@ class CompressionApp(ctk.CTk):
             toolbar,
             text="NEAREST ölçekleme aktif: blok bozunmaları yumuşatılmaz.",
             text_color=TEXT_SECONDARY,
-            font=ctk.CTkFont(size=12),
+            font=FONT_BODY,
         ).pack(side="left", padx=(12, 0))
 
         _render_zoom(zoom_var.get())
@@ -4313,13 +4367,19 @@ class CompressionApp(ctk.CTk):
 
         elif method == "JPEG2000 (DWT)":
             export_target_bytes = int(target_size_bytes) if cr_mode else int((target_bpp * num_pixels) / 8)
-            if cr_mode:
-                q_step = self._find_best_dwt_q_step_by_ratio(target_ratio, wavelet, level)
+            manual_enabled = snap.get("manual_step_enabled", False)
+            manual_value = snap.get("manual_step_value")
+
+            if manual_enabled and manual_value is not None and manual_value > 0:
+                q_step = float(manual_value)
             else:
-                channel_multiplier = 3 if is_color_luma else 1
-                q_step = self._find_best_dwt_q_step(
-                    target_bpp, num_pixels, wavelet, level, channel_multiplier=channel_multiplier,
-                )
+                if cr_mode:
+                    q_step = self._find_best_dwt_q_step_by_ratio(target_ratio, wavelet, level)
+                else:
+                    channel_multiplier = 3 if is_color_luma else 1
+                    q_step = self._find_best_dwt_q_step(
+                        target_bpp, num_pixels, wavelet, level, channel_multiplier=channel_multiplier,
+                    )
             eval_result = self._evaluate_dwt_jpeg2000_step(
                 q_step,
                 wavelet,
@@ -4534,6 +4594,15 @@ class CompressionApp(ctk.CTk):
                     f"Huffman {size_for_ratio/1024:.1f} KB (BPP≈{actual_bpp:.2f}, {actual_ratio:.1f}:1)"
                     f"{preview_note}{ref_note}"
                 )
+            # Hedef ile gerçek sonuç arasındaki farkı kontrol et, büyükse uyar
+            if cr_mode:
+                target_val, actual_val, label = target_ratio, actual_ratio, "CR"
+            else:
+                target_val, actual_val, label = target_bpp, actual_bpp, "BPP"
+            if target_val > 0:
+                rel_diff = abs(actual_val - target_val) / target_val
+                if rel_diff > 0.15:  # %15'ten fazla sapma varsa uyar
+                    mode_label += f" | ⚠ Hedefe tam ulaşılamadı ({label} hedef {target_val:.2f}, gerçek {actual_val:.2f})"
         elif cr_mode:
             mode_label = (
                 f"Mod: CR {target_ratio:.1f}:1 → Hedef {target_size_bytes/1024:.1f} KB | "

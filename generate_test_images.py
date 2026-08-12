@@ -167,7 +167,7 @@ def main():
     print("🔀 Creating hybrid image...")
     hybrid_img = create_hybrid_image(512, 512)
     hybrid_path = output_dir / "test_hybrid_mixed.jpg"
-    cv2.imwrite(str(hybrid_img), hybrid_img)
+    cv2.imwrite(str(hybrid_path), hybrid_img)
     print(f"   ✓ Saved: {hybrid_path}")
     
     print("\n✅ Test images generated successfully!")

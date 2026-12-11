@@ -23,6 +23,7 @@ from datetime import datetime
 from dataclasses import dataclass, field, asdict
 
 from core.image_classifier import ImageClassifier, ImageType, ImageTypeEvaluator
+from core.utils import ssim_fn_any
 
 logger = logging.getLogger(__name__)
 
@@ -416,8 +417,7 @@ class ImageTypeComparisonRunner:
         else:
             result.psnr = float(20 * np.log10(255.0 / np.sqrt(mse)))
 
-        # Simple SSIM approximation
-        result.ssim = float(np.exp(-mse / 1000.0))
+        result.ssim = ssim_fn_any(orig, recon, data_range=255.0)
 
         # Size metrics fallback: if caller did not provide measured sizes.
         if result.original_size <= 0:

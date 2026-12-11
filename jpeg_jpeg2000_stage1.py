@@ -21,6 +21,8 @@ import numpy as np
 import pywt
 import matplotlib.pyplot as plt
 
+from core.pr_qmf import is_pr_qmf, wavedec2_prqmf, waverec2_prqmf, max_level_prqmf
+
 
 class ImagePreprocessor:
     """
@@ -157,24 +159,34 @@ class DWTTransformer:
             coeffs_dict = {}
             for ch_idx, ch_name in enumerate(channels):
                 ch_data = image_2d[:, :, ch_idx]
-                coeffs_dict[ch_name] = pywt.wavedec2(
-                    data=ch_data,
-                    wavelet=self.wavelet_name,
-                    level=self.level,
-                    mode="periodization",
-                )
+                if is_pr_qmf(self.wavelet_name):
+                    coeffs_dict[ch_name] = wavedec2_prqmf(
+                        ch_data, self.wavelet_name, level=self.level
+                    )
+                else:
+                    coeffs_dict[ch_name] = pywt.wavedec2(
+                        data=ch_data,
+                        wavelet=self.wavelet_name,
+                        level=self.level,
+                        mode="periodization",
+                    )
             # Renkli (3 kanal) durumda kanal bazlı katsayı sözlüğü döner.
             # Çağıranlar tek kanal (2B) için List bekler; tip uyumu için cast edilir.
             return cast(List, coeffs_dict)
         
         elif image_2d.ndim == 2:
             # 2B (Y channel / Grayscale)
-            coeffs = pywt.wavedec2(
-                data=image_2d,
-                wavelet=self.wavelet_name,
-                level=self.level,
-                mode="periodization",  # JPEG2000'e benzeyen sınır koşulu
-            )
+            if is_pr_qmf(self.wavelet_name):
+                coeffs = wavedec2_prqmf(
+                    image_2d, self.wavelet_name, level=self.level
+                )
+            else:
+                coeffs = pywt.wavedec2(
+                    data=image_2d,
+                    wavelet=self.wavelet_name,
+                    level=self.level,
+                    mode="periodization",  # JPEG2000'e benzeyen sınır koşulu
+                )
             return coeffs
         
         else:

@@ -65,6 +65,8 @@ def figure_canvas_redraw(canvas: Any) -> None:
 
 # Aşama 1 modülü: Unicode yol destekli yükleme + DWT sınıfları
 from jpeg_jpeg2000_stage1 import DWTTransformer, ImagePreprocessor
+from core.pr_qmf import is_pr_qmf, wavedec2_prqmf, waverec2_prqmf, max_level_prqmf
+from core.utils import ssim_fn
 
 # Aşama 4 modülü: Huffman entropy kodlama (FR-15 ile FR-20)
 from huffman_codec import huffman_compressed_size, encode_coeffs, decode_coeffs
@@ -187,6 +189,8 @@ def _dct_sample_block_centered(
         bi, bj = block_pos
         bi = int(np.clip(bi, 0, max(0, h0 - block_size)))
         bj = int(np.clip(bj, 0, max(0, w0 - block_size)))
+        bi = (bi // block_size) * block_size
+        bj = (bj // block_size) * block_size
     block_u8 = g_u8[bi : bi + block_size, bj : bj + block_size]
     centered = block_u8.astype(np.float32) - 128.0
     return block_u8, centered.astype(np.float32), (bi, bj)
@@ -455,7 +459,11 @@ def _dwt_single_level_four_bands(luma: np.ndarray, wavelet: str) -> Tuple[List[n
     data = np.asarray(luma, dtype=np.float64)
     if data.ndim == 3:
         data = data[:, :, 0]
-    LL, (cH, cV, cD) = pywt.dwt2(data, wavelet, mode="periodization")
+    if is_pr_qmf(wavelet):
+        from core.pr_qmf import dwt2_prqmf
+        LL, (cH, cV, cD) = dwt2_prqmf(data, wavelet)
+    else:
+        LL, (cH, cV, cD) = pywt.dwt2(data, wavelet, mode="periodization")
     # pywt: cH=horizontal/LH, cV=vertical/HL, cD=diagonal/HH
     bands = [LL, cV, cH, cD]
     energies = [float(np.sum(b ** 2)) for b in bands]
@@ -524,9 +532,14 @@ def _ensure_dwt_coeff_list(
         if isinstance(coeffs[0], np.ndarray):
             return list(coeffs)
     data = _luma_to_2d_for_dwt(luma_2d)
-    max_level = pywt.dwtn_max_level(data.shape, wavelet)
-    use_level = max(1, min(int(level), max_level))
-    return pywt.wavedec2(data, wavelet, level=use_level, mode="periodization")
+    if is_pr_qmf(wavelet):
+        max_level = max_level_prqmf(data.shape, wavelet)
+        use_level = max(1, min(int(level), max_level))
+        return wavedec2_prqmf(data, wavelet, level=use_level)
+    else:
+        max_level = pywt.dwtn_max_level(data.shape, wavelet)
+        use_level = max(1, min(int(level), max_level))
+        return pywt.wavedec2(data, wavelet, level=use_level, mode="periodization")
 
 
 def _slice2d_to_bbox(row_slice: slice, col_slice: slice) -> Tuple[int, int, int, int]:
@@ -761,6 +774,59 @@ class DWTLayerViewer(ctk.CTkToplevel):
         figure_canvas_redraw(canvas)
         canvas.get_tk_widget().pack(fill="both", expand=True)
 
+
+class WaveletPreviewWindow(ctk.CTkToplevel):
+    """JPEG DCT modunda, aynı hedefe yaklaşık DWT yeniden kurulumunu ayrı pencerede gösterir."""
+
+    def __init__(self, parent, preview_rgb, actual_bpp, psnr):
+        super().__init__(parent)
+        self.title("Wavelet (DWT) Önizleme")
+        self.geometry("500x600")
+        self.minsize(400, 500)
+
+        header = ctk.CTkLabel(
+            self, text="Wavelet Önizleme (yaklaşık aynı hedef)",
+            font=FONT_SECTION,
+        )
+        header.pack(pady=(16, 8))
+
+        img_label = ctk.CTkLabel(self, text="")
+        img_label.pack(pady=8, padx=16)
+        rgb = preview_rgb
+        if rgb.dtype == np.float32 or rgb.dtype == np.float64:
+            rgb = np.clip(rgb, 0, 255).astype(np.uint8)
+        elif rgb.dtype != np.uint8:
+            rgb = np.clip(rgb, 0, 255).astype(np.uint8)
+        pil = Image.fromarray(rgb)
+        pil.thumbnail((420, 420), Image.Resampling.LANCZOS)
+        w, h = pil.size
+        ctk_img = ctk.CTkImage(light_image=pil, dark_image=pil, size=(w, h))
+        img_label.configure(image=ctk_img, text="")
+        img_label._image = ctk_img
+        self._preview_image = ctk_img
+
+        caption = ctk.CTkLabel(
+            self, text=f"BPP≈{actual_bpp:.2f}, PSNR≈{psnr:.1f} dB",
+            font=FONT_BODY,
+        )
+        caption.pack(pady=8)
+
+        btn_close = ctk.CTkButton(self, text="Kapat", command=self.destroy)
+        btn_close.pack(pady=16)
+
+        self.transient(parent)
+        self.after(20, self._bring_to_front)
+
+    def _bring_to_front(self):
+        try:
+            self.lift()
+            self.focus_force()
+            self.attributes("-topmost", True)
+            self.after(200, lambda: self.attributes("-topmost", False))
+        except Exception:
+            pass
+
+
 class ComparisonWindow(ctk.CTkToplevel):
     """
     JPEG (DCT) vs JPEG2000 (DWT) karşılaştırma penceresi.
@@ -981,11 +1047,17 @@ class ComparisonWindow(ctk.CTkToplevel):
                 psnr_j = psnr_fn(luma_u8.astype(np.float64), jpeg_gray.astype(np.float64))
 
                 # Hedef BPP'ye (hardness) ulaşmak için doğru q_step'i bul
-                q_step = parent._find_best_dwt_q_step(float(hardness), luma_for_dwt.size, wavelet, level)
+                quant_mode = getattr(parent, "_quant_mode", "scalar")
+                q_step = parent._find_best_dwt_q_step(
+                    float(hardness), luma_for_dwt.size, wavelet, level, mode=quant_mode
+                )
                 dwt_tr = DWTTransformer(wavelet_name=wavelet, level=level)
                 coeffs_raw = dwt_tr.apply_dwt2d(luma_for_dwt)
-                q_coeffs = quantize_coeffs(coeffs_raw, q_step)
-                recon_w = pywt.waverec2(q_coeffs, wavelet, mode="periodization")
+                q_coeffs = quantize_coeffs(coeffs_raw, q_step, mode=quant_mode)
+                if is_pr_qmf(wavelet):
+                    recon_w = waverec2_prqmf(q_coeffs, wavelet)
+                else:
+                    recon_w = pywt.waverec2(q_coeffs, wavelet, mode="periodization")
                 recon_w = recon_w[: luma_u8.shape[0], : luma_u8.shape[1]]
                 dwt_gray = np.clip(recon_w, 0, 255).astype(np.uint8)
                 try:
@@ -1206,26 +1278,26 @@ except Exception as _e:
     _KEMAL_PIPELINE_IMPORT_ERROR = str(_e)
     LosslessCompressionPipeline = None  # type: ignore[misc, assignment]
 
-# CustomTkinter genel görünüm: açık tema + mavi vurgu
-ctk.set_appearance_mode("light")
+# CustomTkinter genel görünüm: koyu tema + mavi vurgu teması
+ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
 
 # --- Renk ve boyut sabitleri (tüm arayüzde tutarlılık için tek yerden değiştirin) ---
-BG_MAIN = "#E8EEF2"
-PANEL_BG = "#F4F7FA"
-ACCENT = "#1E88E5"
-ACCENT_HOVER = "#1565C0"
-ACCENT_DARK = "#144870"
-SEP_COLOR = "#CFD8DC"
-TEXT_PRIMARY = "#263238"
-TEXT_SECONDARY = "#607D8B"
-TEXT_MUTED = "#90A4AE"
-SURFACE_NEUTRAL = "#E0E0E0"
-DANGER = "#C62828"
-IMG_FRAME_RADIUS = 14
-RADIUS_SM = 8
-RADIUS_MD = 12
-RADIUS_LG = 16
+BG_MAIN = "#1B2431"          # koyu lacivert arka plan
+PANEL_BG = "#242F3F"         # panel arka planı (koyu, hafif açık)
+ACCENT = "#00BFA5"           # turkuaz vurgu (ana buton rengi)
+ACCENT_HOVER = "#00A896"
+ACCENT_DARK = "#00796B"
+SEP_COLOR = "#37475A"
+TEXT_PRIMARY = "#ECEFF4"     # açık metin (koyu zemin üstünde)
+TEXT_SECONDARY = "#9AA7B8"
+TEXT_MUTED = "#6B7A8F"
+SURFACE_NEUTRAL = "#2D3B4E"
+DANGER = "#FF6B6B"
+IMG_FRAME_RADIUS = 16
+RADIUS_SM = 10
+RADIUS_MD = 14
+RADIUS_LG = 20
 
 # --- Tipografi sabitleri (CompressionApp; ComparisonWindow ayrı ele alınır) ---
 # CTkFont, Tk root oluşmadan yaratılamaz → _ensure_ui_fonts() ile doldurulur.
@@ -1313,7 +1385,7 @@ def psnr_fn(a: np.ndarray, b: np.ndarray, max_val: float = 255.0) -> float:
     return float(10.0 * np.log10((max_val**2) / m))
 
 
-def quantize_coeffs(coeffs: List, step: float) -> List:
+def quantize_coeffs(coeffs: List, step: float, mode: str = "scalar") -> List:
     """
     pywt.wavedec2 çıktısı (liste: [cA, (cH,cV,cD), ...]) üzerinde bant başına kuantalama.
 
@@ -1323,9 +1395,21 @@ def quantize_coeffs(coeffs: List, step: float) -> List:
       - cD = diagonal detail   → HH step
 
     'step' temel kuantalama adımı (Δ); skaler faktörler core.config ile uyumludur.
+    mode="uniform": tüm bantlarda aynı Δ. mode="scalar" (varsayılan): bant ağırlıklı.
     """
     if step <= 0:
         step = 1e-6
+    if mode == "uniform":
+        delta = max(1e-6, float(step))
+        out: List[Any] = [np.round(coeffs[0] / delta) * delta]
+        for tup in coeffs[1:]:
+            cH, cV, cD = tup
+            out.append((
+                np.round(cH / delta) * delta,
+                np.round(cV / delta) * delta,
+                np.round(cD / delta) * delta,
+            ))
+        return out
 
     ll_delta = max(0.5, step * float(_DWT_SCALAR_FACTORS.get("LL", 1.0)) / 8.0)
     lh_step = max(1e-6, step * float(_DWT_SCALAR_FACTORS.get("LH", 2.0)))
@@ -1393,6 +1477,7 @@ class CompressionApp(ctk.CTk):
         self._last_encoded_image_ext: Optional[str] = None
         self._image_refs: Dict[str, Any] = {}  # CTkImage referansları (GC koruması)
         self._dct_block_pos: Optional[Tuple[int, int]] = None  # Örnek 8×8 blok (bi, bj); None → merkez
+        self._last_jpeg_quality: int = 85
         self._run_history: List[Dict[str, Any]] = []  # Son işlem kayıtları (en yeni en üstte gösterilir)
         self._max_history_items: int = 10
         self._history_visible: bool = True
@@ -1412,20 +1497,20 @@ class CompressionApp(ctk.CTk):
         """Pencere yerleşimi: üst başlık → gövde (grid: sol | orta | sağ) → alt durum çubuğu."""
 
         # --- Üst başlık alanı ---
-        header = ctk.CTkFrame(self, fg_color="transparent")
+        header = ctk.CTkFrame(self, fg_color=ACCENT_DARK)
         header.pack(fill="x", padx=24, pady=(18, 8))
 
         ctk.CTkLabel(
             header,
             text="CENG 384 Proje: Görüntü Sıkıştırma Sistemi",
             font=FONT_APP_TITLE,
-            text_color="#1a237e",
+            text_color=TEXT_PRIMARY,
         ).pack(anchor="w")
         ctk.CTkLabel(
             header,
             text="JPEG ve JPEG2000 (DWT) karşılaştırması — kontrol paneli ve anlık analiz",
             font=FONT_APP_SUBTITLE,
-            text_color="#546e7a",
+            text_color=TEXT_SECONDARY,
         ).pack(anchor="w", pady=(4, 0))
 
         # --- Gövde: 3 sütun grid (0=sol kontrol, 1=orta scrollable analiz, 2=sağ history) ---
@@ -1482,9 +1567,11 @@ class CompressionApp(ctk.CTk):
             text="Temizle",
             height=36,
             font=ctk.CTkFont(size=13),
-            fg_color=SURFACE_NEUTRAL,
-            text_color=TEXT_PRIMARY,
-            hover_color="#bdbdbd",
+            fg_color="transparent",
+            border_width=1,
+            border_color=ACCENT,
+            text_color=ACCENT,
+            hover_color=SURFACE_NEUTRAL,
             command=self._on_clear_image,
         )
         btn_clear.pack(fill="x", padx=8, pady=(0, 8))
@@ -1522,7 +1609,7 @@ class CompressionApp(ctk.CTk):
         self.wavelet_var = ctk.StringVar(value="haar")
         self.wavelet_menu = ctk.CTkOptionMenu(
             self.dwt_controls_frame,
-            values=["haar", "db2", "db4", "db6", "db8", "db12", "db32", "bior4.4"],
+            values=["haar", "db2", "db4", "db6", "db8", "db12", "db32", "bior4.4", "prqmf4", "prqmf6"],
             variable=self.wavelet_var,
             command=self._on_wavelet_changed,
             width=250,
@@ -1532,7 +1619,7 @@ class CompressionApp(ctk.CTk):
             self.dwt_controls_frame,
             text="",
             font=FONT_HINT,
-            text_color="#90caf9",
+            text_color=ACCENT,
             wraplength=260,
             justify="left",
         )
@@ -1558,7 +1645,7 @@ class CompressionApp(ctk.CTk):
             self.dwt_controls_frame,
             text="DWT modunda aktif.",
             font=FONT_BODY,
-            text_color="#90caf9",
+            text_color=ACCENT,
             wraplength=260,
             justify="left",
         )
@@ -1652,7 +1739,7 @@ class CompressionApp(ctk.CTk):
             self.compression_control_frame,
             text=self._coeff_range_text(False),
             font=FONT_HINT,
-            text_color="#78909c",
+            text_color=TEXT_MUTED,
         )
         self.coeff_range_label.pack(anchor="w", pady=(2, 0))
         
@@ -1664,7 +1751,7 @@ class CompressionApp(ctk.CTk):
             self.compression_control_frame,
             text="",
             font=FONT_HINT,
-            text_color="#90caf9",
+            text_color=ACCENT,
             justify="left",
         )
         self.quant_hint.pack(anchor="w", pady=(2, 8))
@@ -1676,23 +1763,43 @@ class CompressionApp(ctk.CTk):
             self.left_col,  # Türkçe: sol panel konteyneri (Uygula/Yenile butonunun üstü)
             text="💾 Sıkıştırılmışı İndir",  # Türkçe: buton metni
             command=self._save_compressed_image,  # Türkçe: kaydetme işlemini başlat
-            fg_color="#1f6aa5",  # Türkçe: buton rengi
-            hover_color=ACCENT_DARK,  # Türkçe: hover rengi
+            fg_color="transparent",
+            border_width=1,
+            border_color=ACCENT,
+            text_color=ACCENT,
+            hover_color=SURFACE_NEUTRAL,
         ).pack(fill="x", padx=16, pady=(8, 0))  # Türkçe: sol panelde yerleşim
         btn_apply = ctk.CTkButton(
             self.left_scroll,
             text="Uygula / Yenile",
             height=38,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
             command=self._on_apply_clicked,
         )
         btn_apply.pack(fill="x", padx=8, pady=(16, 12))
+
+        self.btn_wavelet_preview = ctk.CTkButton(
+            self.left_scroll,
+            text="🌊 Wavelet Önizle",
+            command=self._on_wavelet_preview_clicked,
+            fg_color="transparent",
+            border_width=1,
+            border_color=ACCENT,
+            text_color=ACCENT,
+        )
+        self.btn_wavelet_preview.pack(fill="x", padx=8, pady=(0, 12))
+        self.btn_wavelet_preview.pack_forget()
 
         ctk.CTkButton(
             self.left_col,
             text="📊 Metrik Tablosu",
             command=self._show_metrics,
-            fg_color="#1f6aa5",
-            hover_color=ACCENT_DARK,
+            fg_color="transparent",
+            border_width=1,
+            border_color=ACCENT,
+            text_color=ACCENT,
+            hover_color=SURFACE_NEUTRAL,
         ).pack(fill="x", padx=16, pady=(8, 0))
 
         # R-D Analizi butonu
@@ -1703,8 +1810,11 @@ class CompressionApp(ctk.CTk):
                 setattr(self, '_manual_trigger', True),
                 self._run_rd_analysis()
             ],
-            fg_color="#1f6aa5",
-            hover_color="#1b4332",
+            fg_color="transparent",
+            border_width=1,
+            border_color=ACCENT,
+            text_color=ACCENT,
+            hover_color=SURFACE_NEUTRAL,
         ).pack(fill="x", padx=16, pady=(8, 0))
 
         # Görüntü türü testi butonu
@@ -1715,8 +1825,11 @@ class CompressionApp(ctk.CTk):
                 setattr(self, '_manual_trigger', True),
                 self._run_image_type_test()
             ],
-            fg_color="#1f6aa5",
-            hover_color="#1b4332",
+            fg_color="transparent",
+            border_width=1,
+            border_color=ACCENT,
+            text_color=ACCENT,
+            hover_color=SURFACE_NEUTRAL,
         ).pack(fill="x", padx=16, pady=(8, 0))
 
         # Katmanları görselleştir butonu
@@ -1724,8 +1837,11 @@ class CompressionApp(ctk.CTk):
             self.left_col,
             text="👁 Katmanları Gör",
             command=self._show_layers,
-            fg_color="#1f6aa5",
-            hover_color="#1b4332",
+            fg_color="transparent",
+            border_width=1,
+            border_color=ACCENT,
+            text_color=ACCENT,
+            hover_color=SURFACE_NEUTRAL,
         ).pack(fill="x", padx=16, pady=(8, 0))
 
         # JPEG vs JPEG2000 Karşılaştır butonu
@@ -1733,19 +1849,28 @@ class CompressionApp(ctk.CTk):
             self.left_col,
             text="🖼 JPEG vs JPEG2000",
             command=self._show_jpeg_vs_jpeg2000_comparison,
-            fg_color="#1f6aa5",
-            hover_color="#1b4332",
+            fg_color="transparent",
+            border_width=1,
+            border_color=ACCENT,
+            text_color=ACCENT,
+            hover_color=SURFACE_NEUTRAL,
         ).pack(fill="x", padx=16, pady=(8, 16))
 
         # --- Orta: Scrollable alan (görüntüler + şema + grafikler + bantlar alt alta) ---
-        center_scroll = ctk.CTkScrollableFrame(
+        self.center_scroll = ctk.CTkScrollableFrame(
             body,
             fg_color="transparent"
         )
-        center_scroll.grid(row=0, column=1, sticky="nsew", padx=0)
+        self.center_scroll.grid(row=0, column=1, sticky="nsew", padx=0)
+        try:
+            self.center_scroll._parent_canvas.bind(
+                "<MouseWheel>", self._on_center_scroll_event, add="+"
+            )
+        except Exception:
+            pass
 
         # Orta içinde container (pack layoutu)
-        center = ctk.CTkFrame(center_scroll, fg_color="transparent")
+        center = ctk.CTkFrame(self.center_scroll, fg_color="transparent")
         center.pack(fill="x", padx=0)
 
         # --- Görüntüler bölümü ---
@@ -1761,7 +1886,13 @@ class CompressionApp(ctk.CTk):
         img_frame.grid_columnconfigure(1, weight=0)
         img_frame.grid_columnconfigure(2, weight=1)
 
-        self.orig_frame = ctk.CTkFrame(img_frame, corner_radius=IMG_FRAME_RADIUS, fg_color="white")
+        self.orig_frame = ctk.CTkFrame(
+            img_frame,
+            corner_radius=IMG_FRAME_RADIUS,
+            fg_color=SURFACE_NEUTRAL,
+            border_width=1,
+            border_color=SEP_COLOR,
+        )
         self.orig_frame.grid(row=0, column=0, padx=16, pady=20, sticky="n")
         ctk.CTkLabel(self.orig_frame, text="Orijinal Görüntü", font=FONT_LABEL).pack(pady=(12, 6))
         # CTkLabel: görüntü yokken metin; yüklendikten sonra _set_image_label ile PIL/CTkImage
@@ -1770,8 +1901,8 @@ class CompressionApp(ctk.CTk):
             text="Henüz görüntü yok\n\nGörüntü Yükle’ye tıklayın",
             width=380,
             height=320,
-            fg_color="#eceff1",
-            text_color="#78909c",
+            fg_color=BG_MAIN,
+            text_color=TEXT_MUTED,
             font=FONT_SUBSECTION_REG,
             justify="center",
         )
@@ -1788,7 +1919,13 @@ class CompressionApp(ctk.CTk):
         arrow = ctk.CTkLabel(img_frame, text="➜", font=FONT_DECOR, text_color=ACCENT)
         arrow.grid(row=0, column=1, pady=120, padx=30)
 
-        self.recon_frame = ctk.CTkFrame(img_frame, corner_radius=IMG_FRAME_RADIUS, fg_color="white")
+        self.recon_frame = ctk.CTkFrame(
+            img_frame,
+            corner_radius=IMG_FRAME_RADIUS,
+            fg_color=SURFACE_NEUTRAL,
+            border_width=1,
+            border_color=SEP_COLOR,
+        )
         self.recon_frame.grid(row=0, column=2, padx=16, pady=20, sticky="n")
         ctk.CTkLabel(
             self.recon_frame,
@@ -1800,8 +1937,8 @@ class CompressionApp(ctk.CTk):
             text="Önce görüntü yükleyin\n\nSonra Uygula ile işleyin",
             width=380,
             height=320,
-            fg_color="#eceff1",
-            text_color="#78909c",
+            fg_color=BG_MAIN,
+            text_color=TEXT_MUTED,
             font=FONT_SUBSECTION_REG,
             justify="center",
         )
@@ -1818,8 +1955,11 @@ class CompressionApp(ctk.CTk):
             text="🔍 Zoom (Bozunma İncele)",
             height=30,
             command=self._open_recon_zoom_view,
-            fg_color="#1f6aa5",
-            hover_color=ACCENT_DARK,
+            fg_color="transparent",
+            border_width=1,
+            border_color=ACCENT,
+            text_color=ACCENT,
+            hover_color=SURFACE_NEUTRAL,
         )
         self.btn_recon_zoom.pack(padx=16, pady=(0, 12), anchor="e")
 
@@ -1836,7 +1976,13 @@ class CompressionApp(ctk.CTk):
         history_panel.grid_propagate(False)
 
         # İşlem geçmişi: sağ panel
-        self.history_frame = ctk.CTkFrame(history_panel, fg_color="white", corner_radius=RADIUS_MD)
+        self.history_frame = ctk.CTkFrame(
+            history_panel,
+            fg_color=SURFACE_NEUTRAL,
+            corner_radius=RADIUS_MD,
+            border_width=1,
+            border_color=SEP_COLOR,
+        )
         self.history_frame.pack(fill="both", expand=True, padx=8, pady=8)
 
         self.history_header = ctk.CTkFrame(self.history_frame, fg_color="transparent")
@@ -1855,8 +2001,11 @@ class CompressionApp(ctk.CTk):
             width=70,
             height=28,
             command=self._toggle_history_visibility,
-            fg_color="#b0bec5",
-            hover_color=TEXT_MUTED,
+            fg_color="transparent",
+            border_width=1,
+            border_color=ACCENT,
+            text_color=ACCENT,
+            hover_color=SURFACE_NEUTRAL,
         )
         self.btn_toggle_history.pack(side="right", padx=(4, 0), pady=(0, 0))
 
@@ -1872,8 +2021,11 @@ class CompressionApp(ctk.CTk):
             text="Geçmişi Temizle",
             height=30,
             command=self._clear_history,
-            fg_color=TEXT_MUTED,
-            hover_color="#78909c",
+            fg_color="transparent",
+            border_width=1,
+            border_color=ACCENT,
+            text_color=ACCENT,
+            hover_color=SURFACE_NEUTRAL,
         )
         self.btn_clear_history.pack(anchor="e", padx=8, pady=(0, 8))
 
@@ -1889,7 +2041,7 @@ class CompressionApp(ctk.CTk):
             center,
             text="",
             font=FONT_BODY,
-            text_color="#546e7a",
+            text_color=TEXT_SECONDARY,
             wraplength=720,
             justify="left",
         )
@@ -1929,7 +2081,13 @@ class CompressionApp(ctk.CTk):
         self.metric_note.pack(anchor="w", padx=16, pady=(0, 10))
 
         # Analiz önizlemesi — pack sırası _update_dct_center_layout ile yönteme göre ayarlanır
-        self.band_frame = ctk.CTkFrame(center, fg_color="white", corner_radius=RADIUS_MD)
+        self.band_frame = ctk.CTkFrame(
+            center,
+            fg_color=PANEL_BG,
+            corner_radius=RADIUS_MD,
+            border_width=1,
+            border_color=SEP_COLOR,
+        )
 
         self._hist_block_title = ctk.CTkLabel(
             center,
@@ -1940,7 +2098,7 @@ class CompressionApp(ctk.CTk):
             center,
             text="Yönteme göre DWT veya DCT katsayıları",
             font=FONT_BODY,
-            text_color="#78909c",
+            text_color=TEXT_MUTED,
         )
         self.fig = Figure(figsize=(5.5, 5.0), dpi=100)
         self.fig.patch.set_facecolor(PANEL_BG)
@@ -1979,7 +2137,7 @@ class CompressionApp(ctk.CTk):
 
         # --- 1. JPEG Pipeline (collapsible, kompakt) ---
         self._dct_pipeline_open = True
-        self.dct_pipeline_section = ctk.CTkFrame(self.band_row_dct, fg_color="#E8EAF6", corner_radius=RADIUS_SM)
+        self.dct_pipeline_section = ctk.CTkFrame(self.band_row_dct, fg_color=SURFACE_NEUTRAL, corner_radius=RADIUS_SM)
         self.dct_pipeline_section.pack(fill="x", padx=12, pady=(0, 8))
         self.btn_pipeline_toggle = ctk.CTkButton(
             self.dct_pipeline_section,
@@ -1987,8 +2145,8 @@ class CompressionApp(ctk.CTk):
             height=28,
             font=ctk.CTkFont(size=11, weight="bold"),
             fg_color="transparent",
-            text_color=ACCENT_HOVER,
-            hover_color="#C5CAE9",
+            text_color=ACCENT,
+            hover_color=BG_MAIN,
             anchor="w",
             command=self._toggle_dct_pipeline,
         )
@@ -1996,7 +2154,7 @@ class CompressionApp(ctk.CTk):
         self.dct_pipeline_body = ctk.CTkFrame(self.dct_pipeline_section, fg_color="transparent")
         self.dct_pipeline_body.pack(fill="x", padx=4, pady=(0, 6))
         self.fig_dct_pipeline = Figure(figsize=(10.0, 1.15), dpi=100)
-        self.fig_dct_pipeline.patch.set_facecolor("#E8EAF6")
+        self.fig_dct_pipeline.patch.set_facecolor(PANEL_BG)
         pl_frame = ctk.CTkFrame(self.dct_pipeline_body, fg_color="transparent")
         pl_frame.pack(fill="x")
         self.canvas_dct_pipeline = FigureCanvasTkAgg(self.fig_dct_pipeline, master=pl_frame)
@@ -2005,7 +2163,7 @@ class CompressionApp(ctk.CTk):
             self.dct_pipeline_body,
             text="—",
             font=FONT_HINT,
-            text_color="#455a64",
+            text_color=TEXT_SECONDARY,
             wraplength=680,
             justify="left",
         )
@@ -2039,15 +2197,25 @@ class CompressionApp(ctk.CTk):
             sel_info,
             text="Block position: —",
             font=FONT_HINT,
-            text_color="#78909c",
+            text_color=TEXT_MUTED,
         )
         self.dct_block_pos_label.pack(anchor="w", pady=(2, 0))
         ctk.CTkLabel(
             sel_info,
             text="(varsayılan: merkez blok; ileride tıklama ile seçilebilir)",
             font=ctk.CTkFont(size=9),
-            text_color="#b0bec5",
+            text_color=TEXT_MUTED,
         ).pack(anchor="w")
+        self.btn_random_block = ctk.CTkButton(
+            sel_info,
+            text="🎲 Rastgele Blok Seç",
+            command=self._on_random_block_clicked,
+            fg_color="transparent",
+            border_width=1,
+            border_color=ACCENT,
+            text_color=ACCENT,
+        )
+        self.btn_random_block.pack(anchor="w", pady=(6, 0))
 
         dct_mat_grid = ctk.CTkFrame(self.dct_example_frame, fg_color="transparent")
         dct_mat_grid.pack(fill="both", expand=True, padx=8, pady=(0, 10))
@@ -2059,10 +2227,10 @@ class CompressionApp(ctk.CTk):
         def _dct_analysis_cell(row: int, col: int) -> ctk.CTkFrame:
             cell = ctk.CTkFrame(
                 dct_mat_grid,
-                fg_color="#FAFAFA",
+                fg_color=PANEL_BG,
                 corner_radius=RADIUS_SM,
                 border_width=1,
-                border_color=SURFACE_NEUTRAL,
+                border_color=SEP_COLOR,
             )
             cell.grid(row=row, column=col, padx=10, pady=10, sticky="nsew")
             inner = ctk.CTkFrame(cell, fg_color="transparent")
@@ -2092,7 +2260,7 @@ class CompressionApp(ctk.CTk):
             cell_dct,
             text="(DC = top-left, red)",
             font=ctk.CTkFont(size=8),
-            text_color="#78909c",
+            text_color=TEXT_MUTED,
         ).pack(pady=(0, 4))
 
         cell_quant = _dct_analysis_cell(1, 0)
@@ -2108,7 +2276,7 @@ class CompressionApp(ctk.CTk):
             cell_quant,
             text="(gray = zeroed)",
             font=ctk.CTkFont(size=8),
-            text_color="#78909c",
+            text_color=TEXT_MUTED,
         ).pack(pady=(0, 4))
 
         cell_zigzag = _dct_analysis_cell(1, 1)
@@ -2131,7 +2299,7 @@ class CompressionApp(ctk.CTk):
         self.dct_zigzag_coeffs_label.pack(anchor="w", pady=(0, 4))
 
         # --- Metrikler (kompakt) ---
-        self.dct_metrics_frame = ctk.CTkFrame(self.band_row_dct, fg_color="#E3F2FD", corner_radius=RADIUS_SM)
+        self.dct_metrics_frame = ctk.CTkFrame(self.band_row_dct, fg_color=SURFACE_NEUTRAL, corner_radius=RADIUS_SM)
         self.dct_metrics_frame.pack(fill="x", padx=12, pady=(0, 8))
         ctk.CTkLabel(
             self.dct_metrics_frame,
@@ -2145,6 +2313,8 @@ class CompressionApp(ctk.CTk):
         self.dct_metric_psnr.pack(side="left", padx=(0, 14))
         self.dct_metric_mse = ctk.CTkLabel(dct_met_row, text="MSE: —", font=FONT_BODY)
         self.dct_metric_mse.pack(side="left", padx=(0, 14))
+        self.dct_metric_ssim = ctk.CTkLabel(dct_met_row, text="SSIM: —", font=FONT_BODY)
+        self.dct_metric_ssim.pack(side="left", padx=(0, 14))
         self.dct_metric_cr = ctk.CTkLabel(dct_met_row, text="Compression: —", font=FONT_BODY)
         self.dct_metric_cr.pack(side="left", padx=(0, 14))
         self.dct_metric_file = ctk.CTkLabel(dct_met_row, text="File Size: —", font=FONT_BODY)
@@ -2182,7 +2352,7 @@ class CompressionApp(ctk.CTk):
             self.band_row_dwt,
             text="2D DWT Subband Structure (JPEG2000)",
             font=FONT_LABEL,
-            text_color="#6a1b9a",
+            text_color=ACCENT,
         )
         self._lbl_band_row_dwt.pack(anchor="w", padx=12, pady=(4, 2))
         self.band_grid = ctk.CTkFrame(self.band_row_dwt, fg_color="transparent")  # FR-7
@@ -2251,14 +2421,14 @@ class CompressionApp(ctk.CTk):
 
         # --- Alt durum çubuğu (pack sırası: önce body expand; status en altta kalsın diye sonradan pack edilebilir;
         # burada body üstte pack edildiği için status_frame sonra pack bottom ile eklenir) ---
-        self.status_frame = ctk.CTkFrame(self, fg_color=TEXT_PRIMARY, corner_radius=0, height=28)
+        self.status_frame = ctk.CTkFrame(self, fg_color=ACCENT_DARK, corner_radius=0, height=28)
         self.status_frame.pack(fill="x", side="bottom")
         self.status_frame.pack_propagate(False)
         self._status_label = ctk.CTkLabel(
             self.status_frame,
             text="",
             font=FONT_BODY,
-            text_color="#eceff1",
+            text_color=TEXT_PRIMARY,
             anchor="w",
         )
         self._status_label.pack(fill="x", padx=16, pady=4)
@@ -2266,8 +2436,25 @@ class CompressionApp(ctk.CTk):
         self._configure_band_rows_visibility(self.method_var.get())
         self._update_histogram_section_caption(self.method_var.get())
         self._update_analysis_section_title(self.method_var.get())
-        self._update_dct_center_layout(self.method_var.get())
+        self._preserve_scroll_position(self._update_dct_center_layout, self.method_var.get())
         self._update_dwt_controls_visibility(self.method_var.get())
+
+    def _on_center_scroll_event(self, event=None):
+        """Scroll bittikten kısa süre sonra TEK SEFERLİK temiz yeniden
+        çizim yapar (ara kareler yerine)."""
+        if hasattr(self, "_scroll_redraw_job") and self._scroll_redraw_job:
+            try:
+                self.after_cancel(self._scroll_redraw_job)
+            except Exception:
+                pass
+        self._scroll_redraw_job = self.after(80, self._finalize_scroll_redraw)
+
+    def _finalize_scroll_redraw(self):
+        self._scroll_redraw_job = None
+        try:
+            self.center_scroll._parent_canvas.update_idletasks()
+        except Exception:
+            pass
 
     def _luma_y_2d(self) -> np.ndarray:
         """DCT/DWT analizi ve PSNR için tek kanallı luma (float)."""
@@ -2312,6 +2499,16 @@ class CompressionApp(ctk.CTk):
             self.dwt_controls_frame.pack(fill="x", padx=0, pady=0)
         else:
             self.dwt_controls_frame.pack_forget()
+        if hasattr(self, "btn_wavelet_preview"):
+            if method == "JPEG (DCT)":
+                self.btn_wavelet_preview.pack(fill="x", padx=8, pady=(0, 12))
+            else:
+                self.btn_wavelet_preview.pack_forget()
+        if hasattr(self, "btn_random_block"):
+            if method == "JPEG (DCT)":
+                self.btn_random_block.pack(anchor="w", pady=(6, 0))
+            else:
+                self.btn_random_block.pack_forget()
 
     def _update_dct_center_layout(self, method: str) -> None:
         """DCT modunda üst şemayı gizle; histogramı analiz panelinden sonra göster."""
@@ -2364,7 +2561,7 @@ class CompressionApp(ctk.CTk):
         ax.set_xlim(0, 10)
         ax.set_ylim(0, 1.2)
         ax.axis("off")
-        self.fig_dct_pipeline.patch.set_facecolor("#E8EAF6")
+        self.fig_dct_pipeline.patch.set_facecolor(PANEL_BG)
         self.fig_dct_pipeline.subplots_adjust(left=0.02, right=0.98, top=0.92, bottom=0.08)
         steps = [
             (0.05, 0.25, 1.35, 0.7, "RGB→YUV"),
@@ -2456,6 +2653,25 @@ class CompressionApp(ctk.CTk):
             if k in self.dwt_band_title_labels:
                 self.dwt_band_title_labels[k].configure(text=f"{k}\n[DWT]")
 
+    def _on_random_block_clicked(self) -> None:
+        if self.method_var.get() != "JPEG (DCT)":
+            return
+        if self._luma is None:
+            return
+        try:
+            luma_2d = self._luma_y_2d()
+            h, w = luma_2d.shape[:2]
+            max_i = max(0, h - 8)
+            max_j = max(0, w - 8)
+            bi = int(np.random.randint(0, max_i // 8 + 1)) * 8
+            bj = int(np.random.randint(0, max_j // 8 + 1)) * 8
+            self._dct_block_pos = (bi, bj)
+            self._draw_example_8x8_block_analysis(
+                luma_2d, jpeg_quality=self._last_jpeg_quality
+            )
+        except Exception as e:
+            print(f"[Rastgele Blok] Hata: {e}")
+
     def _draw_example_8x8_block_analysis(
         self, luma_2d: np.ndarray, jpeg_quality: int = 85
     ) -> None:
@@ -2529,6 +2745,7 @@ class CompressionApp(ctk.CTk):
         *,
         psnr: float,
         mse: float,
+        ssim: float,
         cr_pct: float,
         file_kb: float,
         ratio: float,
@@ -2538,6 +2755,8 @@ class CompressionApp(ctk.CTk):
             return
         self.dct_metric_psnr.configure(text=f"PSNR: {psnr:.2f} dB")
         self.dct_metric_mse.configure(text=f"MSE: {mse:.4f}")
+        if hasattr(self, "dct_metric_ssim"):
+            self.dct_metric_ssim.configure(text=f"SSIM: {ssim:.3f}")
         self.dct_metric_cr.configure(text=f"Compression: {ratio:.1f}:1 (↓{cr_pct:.0f}%)")
         self.dct_metric_file.configure(text=f"File Size: {file_kb:.1f} KB")
 
@@ -2616,6 +2835,7 @@ class CompressionApp(ctk.CTk):
         jpeg_quality: int = 85,
         psnr: float = 0.0,
         mse: float = 0.0,
+        ssim: float = 0.0,
         cr_pct: float = 0.0,
         file_kb: float = 0.0,
         ratio: float = 0.0,
@@ -2624,11 +2844,23 @@ class CompressionApp(ctk.CTk):
         """JPEG/DCT modu: pipeline → örnek blok → frekans bölgeleri → enerji histogramı."""
         self._draw_example_8x8_block_analysis(luma_2d, jpeg_quality=jpeg_quality)
         self._update_dct_metrics_labels(
-            psnr=psnr, mse=mse, cr_pct=cr_pct, file_kb=file_kb, ratio=ratio
+            psnr=psnr, mse=mse, ssim=ssim, cr_pct=cr_pct, file_kb=file_kb, ratio=ratio
         )
         self._draw_dct_zone_thumbnails(luma_2d)
         self._set_dct_zone_cell_titles(for_compare=for_compare)
         self._draw_dct_zone_histograms(luma_2d, level)
+
+    def _preserve_scroll_position(self, redraw_fn, *args, **kwargs):
+        """Scroll pozisyonunu koruyarak bir yeniden-çizim fonksiyonunu çalıştırır."""
+        try:
+            canvas = self.center_scroll._parent_canvas
+            current_pos = canvas.yview()[0]
+        except Exception:
+            current_pos = None
+            canvas = None
+        redraw_fn(*args, **kwargs)
+        if current_pos is not None and canvas is not None:
+            self.after_idle(lambda pos=current_pos, c=canvas: c.yview_moveto(pos))
 
     def render_dwt_subband_panel(
         self,
@@ -2679,6 +2911,8 @@ class CompressionApp(ctk.CTk):
         if info_dict.get("export_file"):
             table_data.append(("Çıktı dosyası", info_dict["export_file"]))
         table_data.append(("Sıkıştırma (Compression)", info_dict.get("compression", "—")))
+        if "ssim" in info_dict:
+            table_data.append(("SSIM", info_dict["ssim"]))
 
         n_rows = len(table_data)
         row_h = 0.88 / max(n_rows, 1)
@@ -2692,9 +2926,10 @@ class CompressionApp(ctk.CTk):
                     row_h * 0.92,
                     linewidth=1.0,
                     edgecolor="#999999",
-                    facecolor="#d9d9d9",
+                    facecolor=SURFACE_NEUTRAL,
                     alpha=0.9,
                     transform=ax.transAxes,
+                    clip_on=True,
                 )
             )
             ax.text(
@@ -2707,6 +2942,7 @@ class CompressionApp(ctk.CTk):
                 fontsize=9,
                 weight="bold",
                 color=TEXT_PRIMARY,
+                clip_on=True,
             )
             ax.add_patch(
                 Rectangle(
@@ -2715,27 +2951,34 @@ class CompressionApp(ctk.CTk):
                     row_h * 0.92,
                     linewidth=1.0,
                     edgecolor="#999999",
-                    facecolor="white",
+                    facecolor=SURFACE_NEUTRAL,
                     alpha=0.95,
                     transform=ax.transAxes,
+                    clip_on=True,
                 )
             )
+            value_str = str(value)
+            if len(value_str) > 30:
+                value_str = value_str[:27] + "..."
             ax.text(
                 0.04 + col1_w,
                 y + row_h * 0.46,
-                value,
+                value_str,
                 transform=ax.transAxes,
                 ha="left",
                 va="center",
                 fontsize=9,
                 color=TEXT_PRIMARY,
+                clip_on=True,
             )
 
-    def _resize_schema_figure_for_mosaic(self, mosaic_h: int, mosaic_w: int) -> None:
+    def _resize_schema_figure_for_mosaic(self, mosaic_h: int, mosaic_w: int, n_rows: int = 5) -> None:
         """Mosaic en-boy oranına göre fig_schema boyutunu ayarla."""
         aspect = mosaic_w / max(mosaic_h, 1)
         fig_h = float(np.clip(3.2 + 0.55 * (mosaic_h / 256.0), 3.2, 6.8))
         fig_w = float(np.clip(9.5 + 0.35 * aspect, 9.5, 13.0))
+        extra_table_height = max(0, (n_rows - 3)) * 0.35
+        fig_h = fig_h + extra_table_height
         self.fig_schema.set_size_inches(fig_w, fig_h)
 
     def _set_dwt_preview_layout(self, mode: str) -> None:
@@ -2764,6 +3007,15 @@ class CompressionApp(ctk.CTk):
         """Çok seviyeli DWT mosaic (sol) ve bilgi tablosu (sağ). Katsayı yoksa iç içe şema."""
         self.fig_schema.patch.set_facecolor(PANEL_BG)
         n_levels = max(1, int(level))
+        # _draw_dwt_info_table_on_axes ile aynı satır sayısı (resize tablo oluşmadan önce)
+        if info_dict:
+            n_table_rows = (
+                4
+                + (1 if info_dict.get("export_file") else 0)
+                + (1 if "ssim" in info_dict else 0)
+            )
+        else:
+            n_table_rows = 5
 
         coeff_list: Optional[List] = None
         if coeffs is not None:
@@ -2783,7 +3035,7 @@ class CompressionApp(ctk.CTk):
             if mosaic is not None:
                 mh, mw = mosaic.shape
                 n_levels = len(coeff_list) - 1
-                self._resize_schema_figure_for_mosaic(mh, mw)
+                self._resize_schema_figure_for_mosaic(mh, mw, n_rows=n_table_rows)
                 self.fig_schema.subplots_adjust(left=0.04, right=0.98, top=0.92, bottom=0.06, wspace=0.18)
 
                 gs = self.fig_schema.add_gridspec(1, 2, width_ratios=[1.4, 1.0])
@@ -2833,7 +3085,8 @@ class CompressionApp(ctk.CTk):
                 return
 
         # Katsayı yok: ders slaytı tarzı iç içe şema
-        self.fig_schema.set_size_inches(11.0, max(3.5, 2.2 + 0.55 * n_levels))
+        extra_table_height = max(0, (n_table_rows - 3)) * 0.35
+        self.fig_schema.set_size_inches(11.0, max(3.5, 2.2 + 0.55 * n_levels) + extra_table_height)
         self.fig_schema.subplots_adjust(left=0.05, right=0.95, top=0.95, bottom=0.05)
         gs = self.fig_schema.add_gridspec(1, 2, width_ratios=[1.2, 1.0])
         ax_s = self.fig_schema.add_subplot(gs[0, 0])
@@ -2863,12 +3116,12 @@ class CompressionApp(ctk.CTk):
         self.fig_schema.subplots_adjust(left=0.05, right=0.95, top=0.95, bottom=0.05)
 
         flow_steps = [
-            (0.15, 1.55, 1.15, 0.85, "RGB→YUV\n(luma)", "#E8EAF6"),
-            (1.45, 1.55, 1.15, 0.85, "8×8\nBlocks", "#E3F2FD"),
-            (2.75, 1.55, 1.15, 0.85, "DCT\n[-128,127]", "#BBDEFB"),
-            (0.15, 0.35, 1.15, 0.85, "Quantize\n(loss)", "#FFE0B2"),
-            (1.45, 0.35, 1.15, 0.85, "Zigzag\nScan", "#FFF9C4"),
-            (2.75, 0.35, 1.15, 0.85, "Entropy\nCoding", "#C8E6C9"),
+            (0.15, 1.55, 1.15, 0.85, "RGB→YUV\n(luma)", SURFACE_NEUTRAL),
+            (1.45, 1.55, 1.15, 0.85, "8×8\nBlocks", PANEL_BG),
+            (2.75, 1.55, 1.15, 0.85, "DCT\n[-128,127]", SURFACE_NEUTRAL),
+            (0.15, 0.35, 1.15, 0.85, "Quantize\n(loss)", PANEL_BG),
+            (1.45, 0.35, 1.15, 0.85, "Zigzag\nScan", SURFACE_NEUTRAL),
+            (2.75, 0.35, 1.15, 0.85, "Entropy\nCoding", PANEL_BG),
         ]
         for x, y, w, h, lab, color in flow_steps:
             r = Rectangle((x, y), w, h, linewidth=1.5, edgecolor=TEXT_PRIMARY, facecolor=color, alpha=0.9)
@@ -2902,10 +3155,10 @@ class CompressionApp(ctk.CTk):
             col2_w = tbl_w - col1_w
             for i, (label, value) in enumerate(table_data):
                 y = tbl_y + (len(table_data) - 1 - i) * row_h
-                ax.add_patch(Rectangle((tbl_x, y), col1_w, row_h, linewidth=1.0, edgecolor="#999", facecolor="#d9d9d9", alpha=0.9))
-                ax.text(tbl_x + 0.15, y + row_h / 2, label, ha="left", va="center", fontsize=9.5, weight="bold", color=TEXT_PRIMARY)
-                ax.add_patch(Rectangle((tbl_x + col1_w, y), col2_w, row_h, linewidth=1.0, edgecolor="#999", facecolor="white", alpha=0.95))
-                ax.text(tbl_x + col1_w + 0.15, y + row_h / 2, value, ha="left", va="center", fontsize=9.5, color=TEXT_PRIMARY)
+                ax.add_patch(Rectangle((tbl_x, y), col1_w, row_h, linewidth=1.0, edgecolor="#999", facecolor=SURFACE_NEUTRAL, alpha=0.9, clip_on=True))
+                ax.text(tbl_x + 0.15, y + row_h / 2, label, ha="left", va="center", fontsize=9.5, weight="bold", color=TEXT_PRIMARY, clip_on=True)
+                ax.add_patch(Rectangle((tbl_x + col1_w, y), col2_w, row_h, linewidth=1.0, edgecolor=SEP_COLOR, facecolor=SURFACE_NEUTRAL, alpha=0.95, clip_on=True))
+                ax.text(tbl_x + col1_w + 0.15, y + row_h / 2, value, ha="left", va="center", fontsize=9.5, color=TEXT_PRIMARY, clip_on=True)
 
     def _set_status(self, message: str) -> None:
         """Durum çubuğu metnini güncelle — tüm kullanıcı geri bildirimi buraya yönlendirilebilir."""
@@ -3043,6 +3296,8 @@ class CompressionApp(ctk.CTk):
         if hasattr(self, "dct_metric_psnr"):
             self.dct_metric_psnr.configure(text="PSNR: —")
             self.dct_metric_mse.configure(text="MSE: —")
+            if hasattr(self, "dct_metric_ssim"):
+                self.dct_metric_ssim.configure(text="SSIM: —")
             self.dct_metric_cr.configure(text="Compression: —")
             self.dct_metric_file.configure(text="File Size: —")
         self._dct_block_pos = None
@@ -3075,6 +3330,7 @@ class CompressionApp(ctk.CTk):
         history_target_text: str,
         psnr: float,
         mse: float,
+        ssim: float,
         huffman_text: str,
         filename: str = "—",
     ) -> None:
@@ -3086,6 +3342,7 @@ class CompressionApp(ctk.CTk):
             "history_target_text": history_target_text,
             "psnr": round(psnr, 2),
             "mse": round(mse, 4),
+            "ssim": round(ssim, 3),
             "huffman": huffman_text,
             "filename": filename,
         }
@@ -3105,7 +3362,7 @@ class CompressionApp(ctk.CTk):
             ctk.CTkLabel(
                 self.history_scroll,
                 text="Henüz işlem kaydı yok.",
-                text_color="#78909c",
+                text_color=TEXT_MUTED,
                 font=FONT_BODY,
             ).pack(anchor="w", padx=6, pady=6)
             return
@@ -3141,7 +3398,10 @@ class CompressionApp(ctk.CTk):
 
             ctk.CTkLabel(
                 card,
-                text=f"PSNR: {entry['psnr']:.2f} dB   MSE: {entry['mse']:.4f}",
+                text=(
+                    f"PSNR: {entry['psnr']:.2f} dB  MSE: {entry['mse']:.4f}  "
+                    f"SSIM: {entry.get('ssim', 0.0):.3f}"
+                ),
                 font=FONT_BODY,
                 text_color=TEXT_PRIMARY,
                 anchor="w",
@@ -3211,12 +3471,12 @@ class CompressionApp(ctk.CTk):
         self.lbl_orig.configure(
             image="",
             text="Henüz görüntü yok\n\nGörüntü Yükle’ye tıklayın",
-            text_color="#78909c",
+            text_color=TEXT_MUTED,
         )
         self.lbl_recon.configure(
             image="",
             text="Önce görüntü yükleyin\n\nSonra Uygula ile işleyin",
-            text_color="#78909c",
+            text_color=TEXT_MUTED,
         )
 
     @staticmethod
@@ -3350,7 +3610,7 @@ class CompressionApp(ctk.CTk):
         self.wavelet_menu.configure(state=state)
 
         self._update_dwt_controls_visibility(m)
-        self._update_dct_center_layout(m)
+        self._preserve_scroll_position(self._update_dct_center_layout, m)
         
         if self._is_cr_mode():
             self.hardness_title.configure(text="Hedef Sıkıştırma Oranı (örn. 10 = 10:1)")
@@ -3385,6 +3645,8 @@ class CompressionApp(ctk.CTk):
                 "db12": "💠 db12 (Daubechies 12)\n  Hız: Orta\n  Kalite: Yüksek\n  Detay: Çok İnce",
                 "db32": "🧬 db32 (Daubechies 32)\n  Hız: Aşırı Yavaş\n  Kalite: Olağanüstü\n  Detay: Maksimum Ayrışma",
                 "bior4.4": "📐 bior4.4 (Biorthogonal)\n  Hız: Orta\n  Kalite: JPEG2000 Uyumlu\n  Detay: Simetrik",
+                "prqmf4": "🔗 PR-QMF (4-Tap)\n  Hız: Orta\n  Kalite: İyi\n  Detay: Perfect Reconstruction Filtre Bankası",
+                "prqmf6": "🔗 PR-QMF (6-Tap)\n  Hız: Orta\n  Kalite: İyi\n  Detay: Daha Uzun Filtre, Daha Keskin Ayrışma",
             }
             hint_text = wavelet_hints.get(wv, "Dalgacık tipi seçildi.")
             self.wavelet_hint.configure(text=hint_text)
@@ -3412,8 +3674,9 @@ class CompressionApp(ctk.CTk):
         self._schedule_process_debounced()
 
     def _on_quant_mode_change(self, choice: str = "") -> None:
-        """Kuantalama modu değişimi — snap'e aktarılır; uniform henüz ayrı algoritma kullanmaz."""
+        """Kuantalama modu değişimi — snap'e aktarılır ve görüntü yeniden işlenir."""
         self._quant_mode = "uniform" if choice == "Uniform" else "scalar"
+        self._schedule_process_debounced()
 
     def _on_manual_step_toggle(self) -> None:
         """Manuel adım anahtarı: entry'yi aç/kapat."""
@@ -3434,6 +3697,8 @@ class CompressionApp(ctk.CTk):
             "db12": "💠 db12 (Daubechies 12)\n  Hız: Orta\n  Kalite: Yüksek\n  Detay: Çok İnce",
             "db32": "🧬 db32 (Daubechies 32)\n  Hız: Aşırı Yavaş\n  Kalite: Olağanüstü\n  Detay: Maksimum Ayrışma",
             "bior4.4": "📐 bior4.4 (Biorthogonal)\n  Hız: Orta\n  Kalite: JPEG2000 Uyumlu\n  Detay: Simetrik",
+            "prqmf4": "🔗 PR-QMF (4-Tap)\n  Hız: Orta\n  Kalite: İyi\n  Detay: Perfect Reconstruction Filtre Bankası",
+            "prqmf6": "🔗 PR-QMF (6-Tap)\n  Hız: Orta\n  Kalite: İyi\n  Detay: Daha Uzun Filtre, Daha Keskin Ayrışma",
         }
         hint_text = wavelet_hints.get(wv, "Dalgacık tipi seçildi.")
         self.wavelet_hint.configure(text=hint_text)
@@ -3572,6 +3837,45 @@ class CompressionApp(ctk.CTk):
     def _on_apply_clicked(self) -> None:
         """Parametrelerle yeniden işle (arka plan thread)."""
         self._start_process_async()
+
+    def _on_wavelet_preview_clicked(self) -> None:
+        if self.method_var.get() != "JPEG (DCT)":
+            return
+        if self._luma is None:
+            return
+        try:
+            num_pixels = self._luma.shape[0] * self._luma.shape[1]
+            # JPEG'te dalgacık UI gizli, sabit haar + level=2 kullan
+            wavelet = "haar"
+            level = 2
+            # JPEG'in hedeflediği bpp'yi kullan (aynı hedef, "yaklaşık")
+            target_bpp = self._get_compression_coefficient() if not self._is_cr_mode() else 1.0
+            quant_mode = getattr(self, "_quant_mode", "scalar")
+            if self._is_color_image:
+                q_step = self._find_best_dwt_q_step_color_bpp(
+                    target_bpp, num_pixels, wavelet, level, mode=quant_mode
+                )
+            else:
+                q_step = self._find_best_dwt_q_step(
+                    target_bpp, num_pixels, wavelet, level,
+                    channel_multiplier=1, mode=quant_mode,
+                )
+            eval_result = self._evaluate_dwt_jpeg2000_step(
+                q_step, wavelet, level, return_details=True, mode=quant_mode
+            )
+            recon = eval_result.get("recon_luma")
+            if recon is None:
+                return
+            psnr = eval_result.get("psnr", 0.0)
+            compressed_bytes = eval_result.get("compressed_bytes", 0)
+            actual_bpp = (compressed_bytes * 8) / max(1, num_pixels)
+            if isinstance(recon, np.ndarray) and recon.ndim == 3:
+                preview = cv2.cvtColor(np.clip(recon, 0, 255).astype(np.uint8), cv2.COLOR_BGR2RGB)
+            else:
+                preview = recon
+            self._wavelet_preview_win = WaveletPreviewWindow(self, preview, actual_bpp, psnr)
+        except Exception as e:
+            print(f"[Wavelet Önizle] Hata: {e}")
 
     def _save_compressed_image(self) -> None:
         """Sıkıştırılmış/yeniden oluşturulmuş görüntüyü diske kaydeder."""
@@ -3856,6 +4160,7 @@ class CompressionApp(ctk.CTk):
         wavelet: str,
         level: int,
         channel_multiplier: int = 1,
+        mode: str = "scalar",
     ) -> float:
         """
         Hedef BPP'yi karşılayan kuantalama adımını (Δ) ikili arama ile bulur.
@@ -3890,7 +4195,7 @@ class CompressionApp(ctk.CTk):
 
         for _ in range(20):
             mid = (low + high) / 2.0
-            q_c = quantize_coeffs(coeffs, mid)
+            q_c = quantize_coeffs(coeffs, mid, mode=mode)
             _, comp_bytes, _ = _huff_sz(q_c)
 
             diff = abs(comp_bytes - target_bytes)
@@ -3907,6 +4212,39 @@ class CompressionApp(ctk.CTk):
             else:
                 high = mid  # Az byte → adımı küçült (daha az kuantalama)
 
+        return best_step
+
+    def _find_best_dwt_q_step_color_bpp(
+        self,
+        target_bpp: float,
+        num_pixels: int,
+        wavelet: str,
+        level: int,
+        mode: str = "scalar",
+    ) -> float:
+        """Renkli görsel için BPP hedefini TOPLAM Y+Cr+Cb Huffman
+        baytına göre arar (CR modundaki mantıkla aynı disiplin,
+        tek-kanal proxy YOK, channel_multiplier YOK)."""
+        target_bytes = (target_bpp * num_pixels) / 8.0
+        low, high = 0.5, 10000.0
+        best_step = high
+        best_diff = float("inf")
+        for _ in range(20):
+            mid = (low + high) / 2.0
+            eval_result = self._evaluate_dwt_jpeg2000_step(
+                mid, wavelet, level, return_details=False, mode=mode
+            )
+            comp_bytes = eval_result["compressed_bytes"]
+            diff = abs(comp_bytes - target_bytes)
+            if diff < best_diff:
+                best_diff = diff
+                best_step = mid
+            if comp_bytes > target_bytes:
+                low = mid
+            else:
+                high = mid
+            if diff <= 0.05 * target_bytes:
+                return mid
         return best_step
 
     # ------------------------------------------------------------------
@@ -3971,6 +4309,7 @@ class CompressionApp(ctk.CTk):
         coeffs: Any = None,
         comp_ratio: float = 5.0,
         return_details: bool = False,
+        mode: str = "scalar",
     ) -> Tuple[int, Dict[str, Any]]:
         """DWT adımı için Huffman katsayı boyutunu ölç (CR araması bununla yapılır)."""
         dbg = self._evaluate_dwt_jpeg2000_step(
@@ -3980,6 +4319,7 @@ class CompressionApp(ctk.CTk):
             coeffs=coeffs,
             return_details=return_details,
             comp_ratio=comp_ratio,
+            mode=mode,
         )
         return int(dbg["compressed_bytes"]), dbg
 
@@ -3991,6 +4331,7 @@ class CompressionApp(ctk.CTk):
         target_bytes: int,
         coeffs: Any = None,
         comp_ratio: float = 5.0,
+        mode: str = "scalar",
     ) -> Tuple[int, Dict[str, Any]]:
         """DWT adımı için gerçek çıktı dosya boyutunu (JPEG) ölç."""
         dbg = self._evaluate_dwt_jpeg2000_step(
@@ -4000,6 +4341,7 @@ class CompressionApp(ctk.CTk):
             coeffs=coeffs,
             return_details=True,
             comp_ratio=comp_ratio,
+            mode=mode,
         )
         recon = dbg.get("recon_luma")
         if recon is None:
@@ -4103,6 +4445,7 @@ class CompressionApp(ctk.CTk):
         coeffs: Any = None,
         return_details: bool = False,
         comp_ratio: float = 5.0,
+        mode: str = "scalar",
     ) -> Dict[str, Any]:
         """Evaluate one JPEG2000-style DWT step using the same path as final rendering."""
         from huffman_codec import huffman_compressed_size
@@ -4132,14 +4475,17 @@ class CompressionApp(ctk.CTk):
             recon_planes: List[np.ndarray] = []
             for name, plane, plane_step, full_size in planes:
                 plane_coeffs = dwt.apply_dwt2d(plane)
-                q_coeffs = quantize_coeffs(plane_coeffs, plane_step)
+                q_coeffs = quantize_coeffs(plane_coeffs, plane_step, mode=mode)
                 q_coeffs_dict[name] = q_coeffs
                 orig_ch, huff_ch, _ = huffman_compressed_size(q_coeffs)
                 total_orig += orig_ch
                 total_huff += huff_ch
 
                 if return_details:
-                    recon = pywt.waverec2(q_coeffs, wavelet, mode="periodization")
+                    if is_pr_qmf(wavelet):
+                        recon = waverec2_prqmf(q_coeffs, wavelet)
+                    else:
+                        recon = pywt.waverec2(q_coeffs, wavelet, mode="periodization")
                     recon = recon[: plane.shape[0], : plane.shape[1]]
                     if name != "Y":
                         recon = _cv2_resize(recon, full_size, interpolation=cv2.INTER_LINEAR)
@@ -4163,12 +4509,15 @@ class CompressionApp(ctk.CTk):
 
         if coeffs is None:
             coeffs = dwt.apply_dwt2d(luma.astype(np.float64))
-        q_coeffs = quantize_coeffs(coeffs, step)
+        q_coeffs = quantize_coeffs(coeffs, step, mode=mode)
         total_orig, total_huff, _ = huffman_compressed_size(q_coeffs)
         recon_luma = None
         psnr = 0.0
         if return_details:
-            recon_luma = pywt.waverec2(q_coeffs, wavelet, mode="periodization")
+            if is_pr_qmf(wavelet):
+                recon_luma = waverec2_prqmf(q_coeffs, wavelet)
+            else:
+                recon_luma = pywt.waverec2(q_coeffs, wavelet, mode="periodization")
             recon_luma = recon_luma[: luma.shape[0], : luma.shape[1]]
             psnr = psnr_fn(luma.astype(np.float32), recon_luma.astype(np.float32))
         return {
@@ -4180,7 +4529,9 @@ class CompressionApp(ctk.CTk):
             "last_coeffs": q_coeffs,
         }
 
-    def _find_best_dwt_q_step_by_ratio(self, comp_ratio: float, wavelet: str, level: int) -> float:
+    def _find_best_dwt_q_step_by_ratio(
+        self, comp_ratio: float, wavelet: str, level: int, mode: str = "scalar"
+    ) -> float:
         """
         Huffman katsayı boyutunu hedefleyerek DWT kuantalama adımını (Δ) bul.
 
@@ -4202,14 +4553,14 @@ class CompressionApp(ctk.CTk):
         min_delta, max_delta = low, high
         best_step = high
         best_huffman, _ = self._evaluate_dwt_huffman_bytes(
-            high, wavelet, level, coeffs=coeffs, comp_ratio=comp_ratio
+            high, wavelet, level, coeffs=coeffs, comp_ratio=comp_ratio, mode=mode
         )
         target_met = best_huffman <= target_bytes
 
         for _ in range(50):
             mid = (low + high) / 2.0
             huffman_bytes, _ = self._evaluate_dwt_huffman_bytes(
-                mid, wavelet, level, coeffs=coeffs, comp_ratio=comp_ratio
+                mid, wavelet, level, coeffs=coeffs, comp_ratio=comp_ratio, mode=mode
             )
 
             if huffman_bytes <= target_bytes:
@@ -4223,15 +4574,15 @@ class CompressionApp(ctk.CTk):
         if not target_met:
             best_step = high
             best_huffman, dbg = self._evaluate_dwt_huffman_bytes(
-                best_step, wavelet, level, coeffs=coeffs, comp_ratio=comp_ratio, return_details=True
+                best_step, wavelet, level, coeffs=coeffs, comp_ratio=comp_ratio, return_details=True, mode=mode
             )
         else:
             best_huffman, dbg = self._evaluate_dwt_huffman_bytes(
-                best_step, wavelet, level, coeffs=coeffs, comp_ratio=comp_ratio, return_details=True
+                best_step, wavelet, level, coeffs=coeffs, comp_ratio=comp_ratio, return_details=True, mode=mode
             )
 
         best_export_bytes, _ = self._evaluate_dwt_export_bytes(
-            best_step, wavelet, level, target_bytes, coeffs=coeffs, comp_ratio=comp_ratio
+            best_step, wavelet, level, target_bytes, coeffs=coeffs, comp_ratio=comp_ratio, mode=mode
         )
         actual_ratio = orig_bytes / best_export_bytes if best_export_bytes > 0 else 0
         print(f"\n--- DEBUG (DWT CR MODE) ---")
@@ -4369,23 +4720,32 @@ class CompressionApp(ctk.CTk):
             export_target_bytes = int(target_size_bytes) if cr_mode else int((target_bpp * num_pixels) / 8)
             manual_enabled = snap.get("manual_step_enabled", False)
             manual_value = snap.get("manual_step_value")
+            quant_mode = snap.get("quant_mode", "scalar")
 
             if manual_enabled and manual_value is not None and manual_value > 0:
                 q_step = float(manual_value)
             else:
                 if cr_mode:
-                    q_step = self._find_best_dwt_q_step_by_ratio(target_ratio, wavelet, level)
-                else:
-                    channel_multiplier = 3 if is_color_luma else 1
-                    q_step = self._find_best_dwt_q_step(
-                        target_bpp, num_pixels, wavelet, level, channel_multiplier=channel_multiplier,
+                    q_step = self._find_best_dwt_q_step_by_ratio(
+                        target_ratio, wavelet, level, mode=quant_mode
                     )
+                else:
+                    if is_color_luma:
+                        q_step = self._find_best_dwt_q_step_color_bpp(
+                            target_bpp, num_pixels, wavelet, level, mode=quant_mode,
+                        )
+                    else:
+                        q_step = self._find_best_dwt_q_step(
+                            target_bpp, num_pixels, wavelet, level,
+                            channel_multiplier=1, mode=quant_mode,
+                        )
             eval_result = self._evaluate_dwt_jpeg2000_step(
                 q_step,
                 wavelet,
                 level,
                 return_details=True,
                 comp_ratio=target_ratio if cr_mode else max(1.0, orig_bytes / max(1, export_target_bytes)),
+                mode=quant_mode,
             )
             recon_luma = eval_result["recon_luma"]
             if recon_luma is None:
@@ -4424,14 +4784,17 @@ class CompressionApp(ctk.CTk):
 
         else:
             jpeg_quality = self._find_best_jpeg_quality(target_bpp, num_pixels)
-            q_step = self._find_best_dwt_q_step(target_bpp, num_pixels, wavelet, level)
+            quant_mode = snap.get("quant_mode", "scalar")
+            q_step = self._find_best_dwt_q_step(
+                target_bpp, num_pixels, wavelet, level, mode=quant_mode
+            )
             dwt = DWTTransformer(wavelet_name=wavelet, level=level)
             coeffs_raw = dwt.apply_dwt2d(luma.astype(np.float64))
             if isinstance(coeffs_raw, dict):
                 coeffs = coeffs_raw["B"]  # type: ignore[index]
             else:
                 coeffs = coeffs_raw
-            q_coeffs = quantize_coeffs(coeffs, q_step)
+            q_coeffs = quantize_coeffs(coeffs, q_step, mode=quant_mode)
             coeffs_for_plot = coeffs
             try:
                 from huffman_codec import huffman_compressed_size
@@ -4442,7 +4805,10 @@ class CompressionApp(ctk.CTk):
                 compressed_bytes = huffman_bytes
                 huff_saving = 0.0
                 print(f"[WARN] Huffman fallback (compare): {e}")
-            recon_luma = pywt.waverec2(q_coeffs, wavelet, mode="periodization")
+            if is_pr_qmf(wavelet):
+                recon_luma = waverec2_prqmf(q_coeffs, wavelet)
+            else:
+                recon_luma = pywt.waverec2(q_coeffs, wavelet, mode="periodization")
             recon_luma = recon_luma[: luma.shape[0], : luma.shape[1]]
             try:
                 recon_uint8 = np.clip(recon_luma, 0, 255).astype(np.uint8)
@@ -4498,6 +4864,7 @@ class CompressionApp(ctk.CTk):
 
         self._last_cr_mode = cr_mode
         self._is_dct_mode = bool(result.get("is_dct_mode"))
+        self._last_jpeg_quality = result.get("jpeg_quality", 85)
         self._last_encoded_image_bytes = result.get("last_encoded_image_bytes")
         self._last_encoded_image_ext = result.get("last_encoded_image_ext")
         self._recon_luma = recon_luma
@@ -4527,6 +4894,35 @@ class CompressionApp(ctk.CTk):
             mse_ref = luma
         mse = float(np.mean((mse_ref.astype(np.float64) - recon_luma.astype(np.float64)) ** 2))
         psnr = 10 * np.log10(255**2 / mse) if mse > 1e-12 else 99.99
+        ssim_val = 0.0
+        try:
+            ref_for_ssim = mse_ref
+            recon_for_ssim = recon_luma
+            # Kanal sayısı uyumsuzsa 3 kanala indir (BGR/RGB varsay)
+            if isinstance(ref_for_ssim, np.ndarray) and ref_for_ssim.ndim == 3 and ref_for_ssim.shape[2] > 3:
+                ref_for_ssim = ref_for_ssim[:, :, :3]
+            if isinstance(recon_for_ssim, np.ndarray) and recon_for_ssim.ndim == 3 and recon_for_ssim.shape[2] > 3:
+                recon_for_ssim = recon_for_ssim[:, :, :3]
+            # H,W uyumsuzsa recon'u referansın boyutuna resize et
+            if ref_for_ssim.shape[:2] != recon_for_ssim.shape[:2]:
+                recon_for_ssim = cv2.resize(
+                    recon_for_ssim, (ref_for_ssim.shape[1], ref_for_ssim.shape[0]),
+                    interpolation=cv2.INTER_AREA
+                )
+            if ref_for_ssim.ndim == 3:
+                from skimage.metrics import structural_similarity as _ssim
+                ssim_val = float(_ssim(
+                    ref_for_ssim.astype(np.float64), recon_for_ssim.astype(np.float64),
+                    data_range=255.0, channel_axis=-1
+                ))
+            else:
+                ssim_val = ssim_fn(
+                    ref_for_ssim.astype(np.float64), recon_for_ssim.astype(np.float64),
+                    data_range=255.0
+                )
+        except Exception as e:
+            print(f"[SSIM] Hesaplanamadı: {e}")  # sessiz yutma yerine görünür log
+            ssim_val = 0.0
 
         coeff_bytes = compressed_bytes
         export_jpeg_bytes = len(self._last_encoded_image_bytes) if self._last_encoded_image_bytes else 0
@@ -4550,6 +4946,7 @@ class CompressionApp(ctk.CTk):
         self.metric_val_mse.configure(text=f"{mse:.4f}")
         self._last_psnr = f"{psnr:.2f}"
         self._last_mse = f"{mse:.4f}"
+        self._last_ssim = f"{ssim_val:.3f}"
         cr_pct = (
             100.0 * (1.0 - size_for_ratio / actual_orig_bytes)
             if actual_orig_bytes > 0
@@ -4642,6 +5039,7 @@ class CompressionApp(ctk.CTk):
                     "huffman": f"{coeff_bytes/1024:.1f} KB (Huffman estimate)",
                     "export_file": preview_line,
                     "compression": f"Oran: {actual_ratio:.1f}:1 (Huffman)  ↓%{cr_pct:.0f}  |  BPP≈{actual_bpp:.2f}",
+                    "ssim": f"{ssim_val:.3f}",
                 }
             else:
                 info_dict = {
@@ -4650,6 +5048,7 @@ class CompressionApp(ctk.CTk):
                     "huffman": f"{coeff_bytes/1024:.1f} KB",
                     "export_file": f"{preview_jpeg_bytes/1024:.1f} KB{(' ' + export_ext) if export_ext else ''}",
                     "compression": f"Oran: {actual_ratio:.1f}:1  ↓%{cr_pct:.0f}  |  BPP≈{actual_bpp:.2f}",
+                    "ssim": f"{ssim_val:.3f}",
                 }
 
         if method == "JPEG2000 (DWT)":
@@ -4697,6 +5096,7 @@ class CompressionApp(ctk.CTk):
             history_target_text=history_target_text,
             psnr=psnr,
             mse=mse,
+            ssim=ssim_val,
             huffman_text=history_huffman,
             filename=filename,
         )
@@ -4709,6 +5109,7 @@ class CompressionApp(ctk.CTk):
                 jpeg_quality=int(result.get("jpeg_quality", 85)),
                 psnr=psnr,
                 mse=mse,
+                ssim=ssim_val,
                 cr_pct=cr_pct,
                 file_kb=preview_jpeg_bytes / 1024.0,
                 ratio=actual_ratio,
@@ -4721,17 +5122,20 @@ class CompressionApp(ctk.CTk):
                 jpeg_quality=int(result.get("jpeg_quality", 85)),
                 psnr=psnr,
                 mse=mse,
+                ssim=ssim_val,
                 cr_pct=cr_pct,
                 file_kb=preview_jpeg_bytes / 1024.0,
                 ratio=actual_ratio,
                 for_compare=True,
             )
-            self.render_dwt_subband_panel(
+            self._preserve_scroll_position(
+                self.render_dwt_subband_panel,
                 coeffs_for_plot, y2, level, info_dict=info_dict, wavelet=wavelet, for_compare=True
             )
         elif coeffs_for_plot is not None:
             if method == "JPEG2000 (DWT)":
-                self.render_dwt_subband_panel(
+                self._preserve_scroll_position(
+                    self.render_dwt_subband_panel,
                     coeffs_for_plot, y2, level, info_dict=info_dict, wavelet=wavelet, for_compare=False
                 )
             elif method == "Lossless (Kayıpsız - Tıbbi)":
@@ -5180,6 +5584,7 @@ class CompressionApp(ctk.CTk):
             n_rows = int(np.ceil(num_images / n_cols))
 
             fig = Figure(figsize=(3.2 * n_cols, 3.0 * n_rows), dpi=100)
+            fig.patch.set_facecolor(PANEL_BG)
             fig.suptitle('DWT Alt-Bantları (Detaylı)', fontsize=14, fontweight='bold')
 
             for idx, (img, title) in enumerate(zip(images, titles), start=1):
@@ -5292,7 +5697,7 @@ class CompressionApp(ctk.CTk):
 
         window = tk.Toplevel(self)
         window.title('Sıkıştırma Metrikleri')
-        window.geometry('560x460' if cr_mode else '560x380')
+        window.geometry('560x492' if cr_mode else '560x412')
         window.resizable(True, False)
 
         frame = ttk.Frame(window, padding=20)
@@ -5305,7 +5710,7 @@ class CompressionApp(ctk.CTk):
         style.configure('Treeview', rowheight=32, font=('Arial', 10))
         style.configure('Treeview.Heading', font=('Arial', 11, 'bold'))
 
-        n_rows = 10 if cr_mode else 6
+        n_rows = 11 if cr_mode else 7
         columns = ('Metrik', 'Değer')
         tree = ttk.Treeview(frame, columns=columns, height=n_rows, show='headings')
         tree.column('Metrik', width=280, anchor='w')
@@ -5342,6 +5747,7 @@ class CompressionApp(ctk.CTk):
         metrics_data += [
             ('PSNR (dB)', str(self._last_psnr) if hasattr(self, '_last_psnr') else '—'),
             ('MSE', str(self._last_mse) if hasattr(self, '_last_mse') else '—'),
+            ('SSIM', str(self._last_ssim) if hasattr(self, '_last_ssim') else '—'),
             ('Huffman / Sıkıştırılmış Boyut (KB)', str(self._last_huff) if hasattr(self, '_last_huff') else '—'),
         ]
 

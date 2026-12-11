@@ -231,6 +231,23 @@ def ssim_fn(original: np.ndarray, reconstructed: np.ndarray,
     return float(ssim_val)
 
 
+def ssim_fn_any(original: np.ndarray, reconstructed: np.ndarray,
+                data_range: float = 255.0) -> float:
+    """2B veya 3B (renkli) görüntüler için güvenli SSIM hesabı.
+    Hata durumunda 0.0 döner."""
+    try:
+        if original.ndim == 3:
+            from skimage.metrics import structural_similarity as _ssim
+            return float(_ssim(
+                original.astype(np.float64), reconstructed.astype(np.float64),
+                data_range=data_range, channel_axis=-1
+            ))
+        else:
+            return ssim_fn(original, reconstructed, data_range=data_range)
+    except Exception:
+        return 0.0
+
+
 def calculate_compression_ratio(original_size: int, compressed_size: int) -> float:
     """
     Sıkıştırma oranını hesapla.

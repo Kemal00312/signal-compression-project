@@ -14,10 +14,13 @@ import logging
 import time
 import json
 import numpy as np
+import cv2
 from pathlib import Path
 from typing import Dict, List, Any, Tuple, Optional
 from dataclasses import dataclass, asdict
 from datetime import datetime
+
+from core.utils import ssim_fn_any
 
 logger = logging.getLogger(__name__)
 
@@ -166,8 +169,12 @@ class RateDistortionAnalyzer:
                 logger.error(f"DWT fallback also failed: {e2}")
                 raise
 
+        from huffman_codec import huffman_compressed_size
+        _, huff_bytes, _ = huffman_compressed_size(quantized)
+        actual_dwt_bytes = int(huff_bytes)
+
         return self._compute_rd_point(
-            image, reconstructed, quality, original_size, "DWT"
+            image, reconstructed, quality, original_size, "DWT", actual_dwt_bytes
         )
 
     def _compress_dct(
@@ -192,8 +199,12 @@ class RateDistortionAnalyzer:
             dct_coeffs[np.abs(dct_coeffs) < threshold] = 0
             reconstructed = idct2_ortho(dct_coeffs)
 
+        image_u8 = np.clip(image, 0, 255).astype(np.uint8)
+        ok, enc = cv2.imencode(".jpg", image_u8, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+        actual_dct_bytes = int(enc.nbytes) if ok else None
+
         return self._compute_rd_point(
-            image, reconstructed, quality, original_size, "DCT"
+            image, reconstructed, quality, original_size, "DCT", actual_dct_bytes
         )
 
     def _compute_rd_point(
@@ -217,7 +228,7 @@ class RateDistortionAnalyzer:
         else:
             psnr = float(20 * np.log10(255.0 / np.sqrt(mse)))
 
-        ssim_val = float(np.exp(-mse / 1000.0))
+        ssim_val = ssim_fn_any(orig, recon, data_range=255.0)
 
         total_pixels = orig.size
 
